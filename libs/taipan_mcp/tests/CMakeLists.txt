@@ -11,6 +11,7 @@ add_executable(test_mcp_sdk test_mcp_sdk.cpp)
 
 target_link_libraries(test_mcp_sdk PRIVATE
     taipan::mcp
+    taipan::http1      # Wave 2 integration test: live Http1Server on port 0 (header-only include path)
     GTest::gtest_main
 )
 

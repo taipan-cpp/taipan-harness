@@ -12,6 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MCP_BUILD_TESTS "Build taipan::mcp unit and integration tests" ON)
+option(MCP_BUILD_EXAMPLES "Build taipan::mcp runnable examples" ON)
 
 # --- taipan via FetchContent ---------------------------------------------------
 # FETCHCONTENT_SOURCE_DIR_TAIPAN may point at ../taipan for an instant local
@@ -52,3 +53,7 @@ if(MCP_BUILD_TESTS)
 endif()
 
 add_subdirectory(libs/taipan_mcp)
+
+if(MCP_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeLists.txt")
+    add_subdirectory(examples)
+endif()

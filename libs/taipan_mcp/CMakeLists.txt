@@ -15,7 +15,11 @@ target_include_directories(taipan_mcp INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 
-target_link_libraries(taipan_mcp INTERFACE taipan::codec)
+# Wave 2: streamable_http_transport.hpp consumes taipan::core (Router /
+# RequestHead / ByteStream / RawResponse from the public web_core SDK). Still
+# zero harness/ headers — INTENTS.md §1 holds; the TCP adapter (taipan::http1 /
+# taipan::http2) stays in the consumer TU (examples / tests).
+target_link_libraries(taipan_mcp INTERFACE taipan::codec taipan::core)
 
 target_compile_features(taipan_mcp INTERFACE cxx_std_26)
 set_target_properties(taipan_mcp PROPERTIES INTERFACE_CXX_EXTENSIONS OFF)
