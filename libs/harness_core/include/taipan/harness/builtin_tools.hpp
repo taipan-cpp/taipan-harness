@@ -72,11 +72,12 @@ struct run_command_args {
 
 // --- Tool executor registry ----------------------------------------------------
 
-/// Neutral tool contract (namespace taipan::harness): a name -> executor map.
-/// An executor is `std::expected<std::string, std::string>(std::string_view
-/// arguments_json)`. Wave 4.2c adds an optional `input_schema` (JSON text) so
-/// the AgentLoop can pass the registered tools' schemas to the worker LLM —
-/// the registry stays reflection-free; schema strings are owner by the caller.
+/// Neutral tool contract (namespace taipan::harness): name -> executor, where
+/// executor = `std::expected<std::string,std::string>(std::string_view args)`.
+/// Wave 4.2c adds optional input_schema JSON text so the AgentLoop can pass the
+/// registered tools' schemas to the worker. The registry is reflection-free and
+/// stored as a flat vector (a handful of tools; avoids unordered_map rehash
+/// tearing under g++-16 -fsanitize).
 class ToolExecutorRegistry {
   public:
     using executor_t = std::function<std::expected<std::string, std::string>(std::string_view)>;
@@ -89,22 +90,29 @@ class ToolExecutorRegistry {
     void add_tool(std::string name, executor_t executor, std::string input_schema = {})
     {
         if (name.empty()) return;
-        entries_[std::move(name)] = Entry{std::move(executor), std::move(input_schema)};
+        for (auto& e : entries_) {
+            if (e.name == name) {
+                e.executor = std::move(executor);
+                e.input_schema = std::move(input_schema);
+                return;
+            }
+        }
+        entries_.push_back(Entry{std::move(name), std::move(executor), std::move(input_schema)});
     }
 
     [[nodiscard]] auto call(std::string_view name, std::string_view arguments_json) const
         -> std::expected<std::string, std::string>
     {
-        auto it = entries_.find(std::string{name});
-        if (it == entries_.end()) return std::unexpected("unknown tool: " + std::string{name});
-        return it->second.executor(arguments_json);
+        const auto* entry = find(name);
+        if (!entry) return std::unexpected("unknown tool: " + std::string{name});
+        return entry->executor(arguments_json);
     }
 
     [[nodiscard]] auto names() const -> std::vector<std::string>
     {
         std::vector<std::string> out;
         out.reserve(entries_.size());
-        for (const auto& [name, _] : entries_) out.push_back(name);
+        for (const auto& e : entries_) out.push_back(e.name);
         return out;
     }
 
@@ -112,7 +120,7 @@ class ToolExecutorRegistry {
     {
         std::vector<ToolInfo> out;
         out.reserve(entries_.size());
-        for (const auto& [name, e] : entries_) out.push_back(ToolInfo{name, e.input_schema});
+        for (const auto& e : entries_) out.push_back(ToolInfo{e.name, e.input_schema});
         return out;
     }
 
@@ -120,10 +128,19 @@ class ToolExecutorRegistry {
 
   private:
     struct Entry {
+        std::string name;
         executor_t executor;
         std::string input_schema;
     };
-    std::unordered_map<std::string, Entry> entries_;
+    std::vector<Entry> entries_;
+
+    [[nodiscard]] auto find(std::string_view name) const -> const Entry*
+    {
+        for (const auto& e : entries_) {
+            if (e.name == name) return &e;
+        }
+        return nullptr;
+    }
 };
 
 // --- Builtin tools plugin ------------------------------------------------------

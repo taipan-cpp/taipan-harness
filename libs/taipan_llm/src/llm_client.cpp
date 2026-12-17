@@ -36,11 +36,14 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -54,6 +57,42 @@
 
 namespace taipan::llm {
 namespace {
+
+// --- client-side RPM throttle (Wave 4.3) --------------------------------------
+// Process-wide map keyed by profile identity (name, falling back to base_url):
+// the next send for the same key waits out `min_request_interval_ms` since the
+// previous send. Guarded by a mutex so concurrent AgentLoops on one profile
+// cannot burst past the configured RPM. A sleep of at most the interval is a
+// bounded wait — never an unbounded block (INTENTS.md §2.2).
+
+[[nodiscard]] inline auto rate_key(const ProviderProfile& profile) noexcept -> std::string
+{
+    return profile.name.empty() ? profile.base_url : profile.name;
+}
+
+struct RateSlot { std::chrono::steady_clock::time_point last_send; };
+
+inline void acquire_rate_slot(const ProviderProfile& profile)
+{
+    const auto interval = profile.min_request_interval_ms;
+    if (interval <= 0) return;
+    const auto key = rate_key(profile);
+    const std::int64_t interval_ms = std::clamp<std::int64_t>(interval, 1, 600'000);
+    std::int64_t wait_ms = 0;
+    {
+        static std::mutex mutex;
+        static std::unordered_map<std::string, RateSlot> slots;
+        std::lock_guard lock{mutex};
+        auto& slot = slots[key];
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - slot.last_send).count();
+        wait_ms = interval_ms - static_cast<std::int64_t>(elapsed);
+        if (wait_ms > interval_ms) wait_ms = interval_ms;   // clock skew / wrap safety
+        if (wait_ms < 0) wait_ms = 0;
+        slot.last_send = now;   // the slot was granted at `now`; the sleep below only gates the send
+    }
+    if (wait_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+}
 
 // --- tiny URL split (no URL library; base_url shapes are small and fixed) ----
 struct UrlParts {
@@ -319,8 +358,8 @@ auto chat_messages_json(const std::vector<ChatMessage>& msgs) -> std::string
     return out;
 }
 
-auto LlmClient::post_stream(const ProviderProfile& profile, std::string_view messages_json,
-                            OnToken on_token) -> LlmResult
+auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_view messages_json,
+                                   OnToken on_token) -> LlmResult
 {
     LlmResult result;
     if (profile.base_url.empty()) {
@@ -328,6 +367,9 @@ auto LlmClient::post_stream(const ProviderProfile& profile, std::string_view mes
         if (on_token) on_token({}, true);
         return result;
     }
+    // Client-side RPM throttle (Wave 4.3): wait out min_request_interval_ms
+    // since the previous send to THIS profile before every dial attempt.
+    acquire_rate_slot(profile);
 
     const UrlParts target = split_url(profile.base_url);
     const std::optional<UrlParts> proxy_opt = [&] {
@@ -411,6 +453,28 @@ auto LlmClient::post_stream(const ProviderProfile& profile, std::string_view mes
     }
     if (!headers_done && !parser.saw_done() && result.error_text.empty() && wire.empty()) {
         result.error_text = "no response bytes within the timeout budget";
+    }
+    return result;
+}
+
+auto LlmClient::post_stream(const ProviderProfile& profile, std::string_view messages_json,
+                            OnToken on_token) -> LlmResult
+{
+    // 429 backoff retry (Wave 4.3): up to 3 attempts with exponential backoff
+    // (500 ms base, ×2 per attempt, capped at 8 s). The rate-slot gate runs
+    // before every dial attempt, so a retried request still honours the RPM
+    // cap; a transport failure (no HTTP status) is not retried — only the
+    // server's own "429 Too Many Requests" is.
+    constexpr int k_max_attempts = 3;
+    LlmResult result;
+    for (int attempt = 0; attempt < k_max_attempts; ++attempt) {
+        if (attempt > 0) {
+            const std::int64_t backoff_ms =
+                std::clamp<std::int64_t>(500LL << (attempt - 1), 500, 8000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+        }
+        result = post_stream_attempt(profile, messages_json, on_token);
+        if (result.http_status != 429) break;
     }
     return result;
 }

@@ -17,7 +17,8 @@ cmake_minimum_required(VERSION 3.30)
 
 add_library(taipan_harness_core STATIC
     src/context.cpp src/builtin_tools.cpp
-    src/git_utils.cpp src/watchdog_plugin.cpp src/agent_loop.cpp src/wave_queue.cpp)
+    src/git_utils.cpp src/watchdog_plugin.cpp src/agent_loop.cpp src/wave_queue.cpp
+    src/app_config.cpp src/mcp_client_plugin.cpp)
 add_library(taipan::harness ALIAS taipan_harness_core)
 
 target_include_directories(taipan_harness_core PUBLIC
@@ -27,6 +28,7 @@ target_include_directories(taipan_harness_core PUBLIC
 target_link_libraries(taipan_harness_core PUBLIC
     taipan::codec
     taipan::llm      # AgentLoop: taipan::llm::LlmClient / HarnessConfig (Wave 4.2c)
+    taipan::mcp      # McpClientPlugin: taipan::mcp::transport base + JSON-RPC types (Wave 4.3)
     taipan::watchdog # WatchdogPlugin wraps taipan::watchdog::WatchdogEngine
 )
 

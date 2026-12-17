@@ -465,3 +465,110 @@ TEST(LlmClientIntegration, ConnectTunnelHandshakeThroughProxy)
     // budget expiry (expected), not a crash or a mis-dial to the origin.
     EXPECT_NE(res.error_text.find("no response bytes within the timeout budget"), std::string::npos);
 }
+// --- Wave 4.3: client-side RPM throttle (min_request_interval_ms) ----------------
+
+namespace {
+
+// Scripted per-call-status mock (this TU only): bodies[idx] rides an explicit
+// HTTP status from statuses[idx] (default 200) so a real "429 Too Many
+// Requests" status line reaches the client's status parser.
+struct ScriptedMock429 {
+    std::vector<std::string> bodies;
+    std::vector<int> statuses;
+    std::atomic<int> calls{0};
+};
+
+struct MockServer429 {
+    web::Router router;
+    std::unique_ptr<taipan::http1::Http1Server> server;
+    std::uint16_t port{0};
+};
+
+[[nodiscard]] static auto make_scripted_server_429(std::shared_ptr<ScriptedMock429> script) -> MockServer429
+{
+    MockServer429 ms;
+    ms.router.use([script](web::RequestHead& head, web::ByteStream&, web::AbortSignal&, web::Router::NextFn& next)
+                  -> web::RawResponse {
+        if (head.method == web::HttpMethod::Post && head.path == "/v1/chat/completions") {
+            const int idx = script->calls.fetch_add(1, std::memory_order_relaxed);
+            const int last = static_cast<int>(script->bodies.size()) - 1;
+            const int status = script->statuses.empty() ? 200
+                              : (idx < static_cast<int>(script->statuses.size()) ? script->statuses[idx] : 200);
+            return web::RawResponse{status, {{"Content-Type", "text/event-stream"}}, script->bodies[std::min(idx, last)]};
+        }
+        return next();
+    });
+    ms.server = std::make_unique<taipan::http1::Http1Server>(ms.router);
+    ms.server->start(0);
+    ms.port = ms.server->bound_port();
+    return ms;
+}
+
+} // namespace
+
+TEST(Config, ProviderMinRequestIntervalRoundTrips)
+{
+    const std::string doc = R"({"worker":{"name":"worker","base_url":"http://127.0.0.1:9999/v1/chat/completions","api_key_env":"K","model":"m","proxy_url":"","timeout_ms":5000,"temperature":0,"max_tokens":4,"min_request_interval_ms":2500}})";
+    auto r = taipan::llm::parse_harness_config(doc);
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->worker.min_request_interval_ms, 2500);
+
+    taipan::llm::HarnessConfig c;
+    c.worker.name = "w"; c.worker.base_url = "http://h:1"; c.worker.api_key_env = "k";
+    c.worker.model = "m"; c.worker.timeout_ms = 1; c.worker.temperature = 0; c.worker.max_tokens = 1;
+    c.worker.min_request_interval_ms = 2500;
+    const auto round = taipan::llm::harness_config_to_json(c);
+    auto r2 = taipan::llm::parse_harness_config(round);
+    ASSERT_TRUE(r2);
+    EXPECT_EQ(r2->worker.min_request_interval_ms, 2500);
+}
+
+TEST(LlmClientIntegration, MinRequestIntervalGatesConsecutivePosts)
+{
+    const std::string sse = openai_sse({R"({"choices":[{"delta":{"content":"one"}}]})"});
+    auto ms = make_mock_server(sse);
+    ASSERT_NE(ms.port, 0);
+
+    taipan::llm::ProviderProfile prof;
+    prof.name = "throttled";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 5000; prof.temperature = 0; prof.max_tokens = 4;
+    prof.min_request_interval_ms = 350;
+
+    taipan::llm::LlmClient client;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto r1 = client.post_stream(prof, R"([{"role":"user","content":"a"}])", {});
+    ASSERT_TRUE(r1.error_text.empty()) << r1.error_text;
+    auto r2 = client.post_stream(prof, R"([{"role":"user","content":"b"}])", {});
+    ASSERT_TRUE(r2.error_text.empty()) << r2.error_text;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+    // Two requests gated by a 350 ms slot must be >= ~350 ms apart wall-clock.
+    EXPECT_GE(elapsed, 280) << "rate slot did not hold: elapsed=" << elapsed << "ms";
+    ms.server->stop(); ms.server->join();
+}
+
+TEST(LlmClientIntegration, Http429GetsExponentialBackoffRetries)
+{
+    // First two POSTs: real "429 Too Many Requests" status line, empty body.
+    // Third POST: SSE content. The client must back off and retry up to 3x.
+    auto script = std::make_shared<ScriptedMock429>();
+    script->statuses = {429, 429, 200};
+    script->bodies = {std::string{}, std::string{},
+                      openai_sse({R"({"choices":[{"delta":{"content":"after-429"}}]})"})};
+    auto ms = make_scripted_server_429(script);
+    ASSERT_NE(ms.port, 0);
+
+    taipan::llm::ProviderProfile prof;
+    prof.name = "retry429";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 8000; prof.temperature = 0; prof.max_tokens = 8;
+
+    taipan::llm::LlmClient client;
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+    ms.server->stop(); ms.server->join();
+
+    EXPECT_EQ(script->calls.load(), 3);
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_EQ(res.assistant.content, "after-429");
+}

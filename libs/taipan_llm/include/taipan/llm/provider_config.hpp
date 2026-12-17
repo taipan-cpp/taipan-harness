@@ -39,6 +39,7 @@ struct ProviderProfile {
     std::int64_t timeout_ms{30'000};                    // connect+total request budget
     double temperature{0.7};                            // body field (kept even when 0 — explicit)
     std::int64_t max_tokens{4096};                      // response budget hint
+    std::int64_t min_request_interval_ms{0};            // client-side RPM throttle (0 = off; 2500 ≈ 24 RPM)
 };
 
 // Two independent profiles: `worker` (default pipeline) and `architect`
@@ -250,6 +251,7 @@ struct RawObject {
     if (auto v = obj["timeout_ms"]; !v.empty()) { if (auto n = detail::as_int64(v)) p.timeout_ms = *n; }
     if (auto v = obj["temperature"]; !v.empty()) { if (auto d = detail::as_double(v)) p.temperature = *d; }
     if (auto v = obj["max_tokens"]; !v.empty()) { if (auto n = detail::as_int64(v)) p.max_tokens = *n; }
+    if (auto v = obj["min_request_interval_ms"]; !v.empty()) { if (auto n = detail::as_int64(v)) p.min_request_interval_ms = *n; }
     return p;
 }
 
@@ -315,7 +317,8 @@ struct RawObject {
            ",\"proxy_url\":" + escape_json_string(p.proxy_url) +
            ",\"timeout_ms\":" + std::to_string(p.timeout_ms) +
            ",\"temperature\":" + std::to_string(p.temperature) +
-           ",\"max_tokens\":" + std::to_string(p.max_tokens) + "}";
+           ",\"max_tokens\":" + std::to_string(p.max_tokens) +
+           ",\"min_request_interval_ms\":" + std::to_string(p.min_request_interval_ms) + "}";
 }
 
 [[nodiscard]] inline auto harness_config_to_json(const HarnessConfig& c) -> std::string

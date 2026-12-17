@@ -78,6 +78,8 @@ class LlmClient {
                                    OnToken on_token = {}) -> LlmResult;
 
   private:
+    [[nodiscard]] auto post_stream_attempt(const ProviderProfile& profile, std::string_view messages_json,
+                                           OnToken on_token) -> LlmResult;
     std::string user_agent_;
 };
 

@@ -57,6 +57,10 @@ add_subdirectory(libs/taipan_llm)
 add_subdirectory(libs/taipan_watchdog)
 add_subdirectory(libs/harness_core)
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/apps/CMakeLists.txt")
+    add_subdirectory(apps)
+endif()
+
 if(MCP_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeLists.txt")
     add_subdirectory(examples)
 endif()
