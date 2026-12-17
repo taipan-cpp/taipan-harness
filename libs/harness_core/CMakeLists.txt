@@ -1,10 +1,37 @@
-# libs/harness_core — Cordis-like microkernel placeholder (Wave 4.2b).
+# libs/harness_core — Cordis-like microkernel + BuiltinToolsPlugin (Wave 4.2b).
 #
-# Wave 4.2a extracted the streaming LLM client out of this directory into the
-# autonomous libs/taipan_llm (taipan::llm). The lightweight Context/EventBus/
-# ServiceRegistry/IPlugin microkernel lands here in Wave 4.2b; until then this
-# directory carries no targets and no sources. INTENTS.md §2 holds: nothing in
-# this directory is linked by libs/taipan_mcp, libs/taipan_llm or
-# libs/taipan_watchdog (those three stay fully autonomous).
+# `taipan::harness` (ALIAS `taipan_harness_core`): the hierarchical Context /
+# EventBus / ServiceRegistry / IPlugin microkernel (compact, no reflection —
+# compiles instantly under g++-16 -freflection) and the first plugin
+# BuiltinToolsPlugin with four safe file/process tools. The tool argument
+# structs are parsed through taipan::codec::parse_into in src/builtin_tools.cpp,
+# the single TU that pays the -freflection cost (taipan::codec propagates it
+# INTERFACE, AGENTS.md §4).
+#
+# INTENTS.md §2 isolation: depends ONLY on the base taipan SDK (taipan::codec,
+# header-only) via FetchContent. No taipan_mcp / taipan_llm / taipan_watchdog
+# headers ever enter this layer — and nothing in those three autonomous libs
+# links harness_core (their CMakeLists stay untouched).
 
 cmake_minimum_required(VERSION 3.30)
+
+add_library(taipan_harness_core STATIC src/context.cpp src/builtin_tools.cpp)
+add_library(taipan::harness ALIAS taipan_harness_core)
+
+target_include_directories(taipan_harness_core PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+target_link_libraries(taipan_harness_core PUBLIC taipan::codec)
+
+# The microkernel header carries zero reflected types and compiles instantly,
+# but src/builtin_tools.cpp pays the -freflection cost for parse_into<Args>
+# (AGENTS.md §4: the flag belongs to the single consumer TU, not globally).
+target_compile_options(taipan_harness_core PRIVATE -freflection)
+
+target_compile_features(taipan_harness_core PUBLIC cxx_std_26)
+set_target_properties(taipan_harness_core PROPERTIES CXX_EXTENSIONS OFF)
+
+if(MCP_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+    add_subdirectory(tests)
+endif()
