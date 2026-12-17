@@ -53,6 +53,7 @@ if(MCP_BUILD_TESTS)
 endif()
 
 add_subdirectory(libs/taipan_mcp)
+add_subdirectory(libs/harness_core)
 
 if(MCP_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeLists.txt")
     add_subdirectory(examples)

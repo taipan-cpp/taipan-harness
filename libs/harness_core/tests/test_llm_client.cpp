@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: MIT
+// libs/harness_core/tests/test_llm_client.cpp — Wave 4.1 unit + integration tests.
+//
+// Covers (ROADMAP Wave 4.1, INTENTS.md §2.2):
+//   * HarnessConfig parsing (worker + architect + per-profile/global proxy +
+//     HTTPS_PROXY/HTTP_PROXY/ALL_PROXY overlay + required `worker` enforcement
+//     + absent `architect` => nullopt + round-trip through the hand-rolled
+//     serializer);
+//   * SseParser gluing of `data:` payloads torn across 1–3 byte chunks, with
+//     content / reasoning_content / several parallel tool_calls, terminal
+//     [DONE], the Fail-Fast malformed_json sweep (unbalanced brackets after
+//     end_stream) and the happy-path complete JSON arguments;
+//   * live integration against `taipan::http1::Http1Server` on port 0 (a
+//     middleware shim returns the raw OpenAI/GigaChat-shaped SSE body — no DTO
+//     reflection in this TU), direct dial, transparent HTTP proxy mode and
+//     the Fail-Fast tripwire over the wire, plus token callback counts;
+//   * a raw CONNECT tunnel handshake (the https-through-http-proxy path) and
+//     the typed SOCKS5 out-of-scope error.
+//
+// The SSE parser and provider config are deliberately reflection-free
+// (AGENTS.md §4), so this TU does NOT need -freflection; taipan::codec
+// propagates the flag anyway through target_link_libraries and the non-rung
+// code compiles either way.
+
+#include "taipan/harness/llm_client.hpp"
+#include "taipan/harness/provider_config.hpp"
+#include "taipan/harness/sse_stream_parser.hpp"
+#include "taipan/http1/server.hpp"
+#include "taipan/web/ports.hpp"
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <gtest/gtest.h>
+
+using namespace taipan::harness;
+using namespace std::chrono_literals;
+
+namespace web = taipan::core;
+
+// --- fixtures: raw POSIX socket helpers (this TU is the adapter test layer) --
+// Same vocabulary as libs/taipan_mcp's epoll tests: Fd RAII, dial, send_all.
+// OS headers are confined to this test TU.
+
+class Fd {
+  public:
+    Fd() noexcept = default;
+    explicit Fd(int fd) noexcept : fd_{fd} {}
+    ~Fd() noexcept { if (fd_ >= 0) ::close(fd_); }
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    Fd(Fd&& other) noexcept : fd_{std::exchange(other.fd_, -1)} {}
+    auto operator=(Fd&& other) noexcept -> Fd&
+    {
+        if (this != &other) { if (fd_ >= 0) ::close(fd_); fd_ = std::exchange(other.fd_, -1); }
+        return *this;
+    }
+    [[nodiscard]] auto get() const noexcept -> int { return fd_; }
+
+  private:
+    int fd_{-1};
+};
+
+static auto dial(std::uint16_t port) -> Fd
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) throw std::runtime_error("dial: socket() failed");
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = ::htons(port);
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(fd);
+        throw std::runtime_error("dial: connect() failed");
+    }
+    return Fd{fd};
+}
+
+static void send_all(int fd, std::string_view data) noexcept
+{
+    while (!data.empty()) {
+        const auto r = ::send(fd, data.data(), data.size(), MSG_NOSIGNAL);
+        if (r < 0) { if (errno == EINTR) continue; return; }
+        data.remove_prefix(static_cast<std::size_t>(r));
+    }
+}
+
+// --- mock SSE body builders ---------------------------------------------------
+
+[[nodiscard]] static auto openai_sse(const std::vector<std::string>& data_payloads) -> std::string
+{
+    std::string body;
+    for (const auto& p : data_payloads) {
+        body += "data: ";
+        body += p;
+        body += "\n";
+    }
+    body += "data: [DONE]\n";
+    return body;
+}
+
+[[nodiscard]] static auto sse_chunked(const std::string& body, int chunk_bytes) -> std::vector<std::string>
+{
+    // Tear the wire body into chunk_bytes-sized fragments (1..3) to exercise
+    // the line-buffer glue exactly as a real TCP stream would deliver it.
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < body.size(); i += static_cast<std::size_t>(chunk_bytes)) {
+        const auto n = std::min(static_cast<std::size_t>(chunk_bytes), body.size() - i);
+        out.emplace_back(body.substr(i, n));
+    }
+    return out;
+}
+
+// --- live mock: taipan::http1::Http1Server on port 0 --------------------------
+// The router carries ONE middleware that short-circuits POST /v1/chat/completions
+// with a raw SSE body (text/event-stream). No DTO reflection in this TU.
+//
+// LIFETIME RULE: Http1Server holds a reference to the Router, so the Router
+// MUST outlive the accept thread — both live together in the returned
+// MockServer fixture (a unique_ptr-only helper died here: stack-use-after-
+// return inside Router::dispatch, caught by ASan).
+
+struct MockServer {
+    web::Router router;
+    std::unique_ptr<taipan::http1::Http1Server> server;
+    std::uint16_t port{0};
+};
+
+static auto make_mock_server(const std::string& sse_body) -> MockServer
+{
+    static std::string g_sse;           // stable storage for the middleware closure
+    g_sse = sse_body;
+    MockServer ms;
+    ms.router.use([](web::RequestHead& head, web::ByteStream&, web::AbortSignal&, web::Router::NextFn& next)
+                  -> web::RawResponse {
+        if (head.method == web::HttpMethod::Post && head.path == "/v1/chat/completions") {
+            return web::RawResponse{200, {{"Content-Type", "text/event-stream"}}, g_sse};
+        }
+        return next();
+    });
+    ms.server = std::make_unique<taipan::http1::Http1Server>(ms.router);
+    ms.server->start(0);
+    ms.port = ms.server->bound_port();
+    return ms;
+}
+
+// --- 1. HarnessConfig parsing + env overlay (worker/architect/proxy) ---------
+
+TEST(Config, WorkerArchitectProxyRoundTrip)
+{
+    const std::string doc = R"({
+        "worker": {"name":"worker","base_url":"https://api.gigachat.ru","api_key_env":"GIGACHAT_TOKEN","model":"GigaChat-Pro","proxy_url":"","timeout_ms":20000,"temperature":0.3,"max_tokens":2048},
+        "architect": {"name":"architect","base_url":"http://127.0.0.1:8080","api_key_env":"ARCH_KEY","model":"arch-1","proxy_url":"socks5h://127.0.0.1:1080","timeout_ms":60000,"temperature":1.0,"max_tokens":8192},
+        "proxy_url": "http://proxy.local:3128"
+    })";
+    auto r = parse_harness_config(doc);
+    ASSERT_TRUE(r) << config_error_name(r.error().kind);
+    const auto& c = *r;
+    EXPECT_EQ(c.worker.name, "worker");
+    EXPECT_EQ(c.worker.base_url, "https://api.gigachat.ru");
+    EXPECT_EQ(c.worker.api_key_env, "GIGACHAT_TOKEN");
+    EXPECT_EQ(c.worker.model, "GigaChat-Pro");
+    EXPECT_EQ(c.worker.timeout_ms, 20000);
+    EXPECT_DOUBLE_EQ(c.worker.temperature, 0.3);
+    EXPECT_EQ(c.worker.max_tokens, 2048);
+    ASSERT_TRUE(c.architect.has_value());
+    EXPECT_EQ(c.architect->proxy_url, "socks5h://127.0.0.1:1080");
+    EXPECT_EQ(effective_proxy_url(c, c.worker), "http://proxy.local:3128");  // global wins
+    EXPECT_EQ(effective_proxy_url(c, *c.architect), "socks5h://127.0.0.1:1080"); // per-profile wins
+    const auto round = harness_config_to_json(c);
+    auto r2 = parse_harness_config(round);
+    ASSERT_TRUE(r2);
+    EXPECT_EQ(r2->worker.model, "GigaChat-Pro");
+    EXPECT_EQ(r2->architect->max_tokens, 8192);
+    EXPECT_EQ(r2->proxy_url.value_or(""), "http://proxy.local:3128");
+}
+
+TEST(Config, EnvProxyOverlayAndMissingWorker)
+{
+    HarnessConfig c{};
+    c.worker.name = "w"; c.worker.base_url = "http://h:1"; c.worker.api_key_env = "K";
+    c.worker.model = "m"; c.worker.timeout_ms = 1; c.worker.temperature = 0; c.worker.max_tokens = 1;
+    ASSERT_EQ(effective_proxy_url(c, c.worker), "");  // nothing configured
+    ::setenv("ALL_PROXY", "http://all:1080", 1);
+    EXPECT_EQ(effective_proxy_url(c, c.worker), "http://all:1080");
+    ::setenv("HTTP_PROXY", "http://http:3128", 1);
+    EXPECT_EQ(effective_proxy_url(c, c.worker), "http://http:3128");
+    ::setenv("HTTPS_PROXY", "http://https:8080", 1);
+    EXPECT_EQ(effective_proxy_url(c, c.worker), "http://https:8080");
+    ::unsetenv("HTTPS_PROXY"); ::unsetenv("HTTP_PROXY"); ::unsetenv("ALL_PROXY");
+
+    auto noarch = parse_harness_config(R"({"worker":{"name":"w","base_url":"x","api_key_env":"k","model":"m","proxy_url":"","timeout_ms":1,"temperature":0,"max_tokens":1}})");
+    ASSERT_TRUE(noarch) << config_error_name(noarch.error().kind);
+    EXPECT_FALSE(noarch->architect.has_value());
+    EXPECT_FALSE(noarch->proxy_url.has_value());
+
+    auto noworker = parse_harness_config(R"({"architect":{"name":"a","base_url":"x","api_key_env":"k","model":"m","proxy_url":"","timeout_ms":1,"temperature":0,"max_tokens":1}})");
+    ASSERT_FALSE(noworker);
+    EXPECT_EQ(noworker.error().kind, ConfigErrorKind::MissingRequiredField);
+
+    auto no_worker_key = parse_harness_config(R"({"x":1})");
+    ASSERT_FALSE(no_worker_key);
+    EXPECT_EQ(no_worker_key.error().kind, ConfigErrorKind::MissingRequiredField);
+
+    // Tolerant scanner: a value that is not an object is still a hard error
+    // (MalformedJson from the nested profile parse) — never an Ok.
+    auto bad_value = parse_harness_config(R"({"worker": 5})");
+    EXPECT_FALSE(bad_value);
+    auto truncated = parse_harness_config(R"({"worker": )");
+    EXPECT_FALSE(truncated);   // incomplete document must never parse as Ok
+}
+
+// --- 2. SseParser: torn 1–3 byte chunks, parallel tool_calls, Fail-Fast ------
+
+TEST(SseParser, TornChunksContentAndReasoning)
+{
+    // content + reasoning_content deltas torn at 1..3 byte boundaries.
+    const std::string body = openai_sse({
+        R"({"choices":[{"delta":{"content":"Hel"}}])",
+        R"({"choices":[{"delta":{"content":"lo, "}}])",
+        R"({"choices":[{"delta":{"reasoning_content":"think"}}])",
+        R"({"choices":[{"delta":{"reasoning_content":"ing"}}])",
+    });
+    SseParser p;
+    int tokens = 0;
+    int finished = 0;
+    SseTokenCallback cb = [&](std::string_view delta, bool fin) {
+        if (!delta.empty()) ++tokens;
+        if (fin) ++finished;
+    };
+    for (const auto& chunk : sse_chunked(body, 2)) p.feed(chunk, &cb);
+    p.end_stream(&cb);
+    EXPECT_TRUE(p.saw_done());
+    EXPECT_TRUE(p.message().stream_finished);
+    EXPECT_EQ(p.message().content, "Hello, ");
+    EXPECT_EQ(p.message().reasoning_content, "thinking");
+    EXPECT_EQ(tokens, 4);                 // four data payloads; [DONE] is NOT a token
+    EXPECT_EQ(finished, 1);               // terminal callback exactly once
+}
+
+TEST(SseParser, ParallelToolCallsAndFailFastSweep)
+{
+    // Two parallel tool calls (index 0 and 1) with id/name/arguments fragments
+    // spread across deltas; call 1 ends with deliberately UNBALANCED JSON so
+    // end_stream() must flag malformed_json (Fail-Fast, Wave 4.1 §3).
+    const std::string body = openai_sse({
+        R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_019","function":{"name":"read_","arguments":"{\"p"}}]}}]})",
+        R"({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_020","function":{"name":"write_","arguments":"{"}}]}}]})",
+        R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"ath\":\"/tmp/x\"}"}}]}}])",
+        R"({"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"a\":1"}}]}}]})",  // unbalanced: no closing brace
+    });
+    SseParser p;
+    int finished = 0;
+    SseTokenCallback cb = [&](std::string_view delta, bool fin) {
+        if (fin) { ++finished; EXPECT_TRUE(p.saw_done()); }
+        (void)delta;
+    };
+    for (const auto& chunk : sse_chunked(body, 3)) p.feed(chunk, &cb);
+    p.end_stream(&cb);
+    const auto& msg = p.message();
+    ASSERT_EQ(msg.tool_calls.size(), 2u);
+    EXPECT_EQ(msg.tool_calls[0].id, "call_019");
+    EXPECT_EQ(msg.tool_calls[0].name, "read_file");
+    EXPECT_EQ(msg.tool_calls[0].arguments_json, R"({"path":"/tmp/x"})");
+    EXPECT_FALSE(msg.tool_calls[0].malformed_json) << "balanced JSON must NOT be flagged";
+    EXPECT_EQ(msg.tool_calls[1].id, "call_020");
+    EXPECT_EQ(msg.tool_calls[1].name, "write_");
+    EXPECT_TRUE(msg.tool_calls[1].malformed_json) << "unbalanced arguments must trip Fail-Fast";
+    EXPECT_TRUE(msg.saw_error);
+    EXPECT_EQ(finished, 1);
+}
+
+TEST(SseParser, EmptyArgumentsAreLegalAndResetBetweenStreams)
+{
+    SseParser p;
+    p.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"t\",\"arguments\":\"\"}}]}}]}\n", nullptr);
+    p.end_stream(nullptr);
+    EXPECT_FALSE(p.message().tool_calls.empty());
+    EXPECT_EQ(p.message().tool_calls[0].arguments_json, "");
+    EXPECT_FALSE(p.message().tool_calls[0].malformed_json);   // empty => legal
+    EXPECT_FALSE(p.message().stream_finished);               // no [DONE] line
+    p.reset();
+    EXPECT_FALSE(p.saw_done());
+    EXPECT_TRUE(p.message().tool_calls.empty());
+}
+
+// --- 3. Live integration: taipan::http1::Http1Server on port 0 ----------------
+
+TEST(LlmClientIntegration, DirectMockServerStreamingToolCalls)
+{
+    const std::string sse = openai_sse({
+        R"({"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"id":"call_7","function":{"name":"run_comm","arguments":"{\"cmd\":\""}}]}}]})",
+        R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"and","arguments":"git status\"}"}}]}}]})",
+    });
+    auto ms = make_mock_server(sse);
+    ASSERT_NE(ms.port, 0);
+
+    ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 5000; prof.temperature = 0; prof.max_tokens = 16;
+
+    std::vector<std::string> tokens;
+    int finished_cb = 0;
+    LlmClient client;
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])",
+                                  [&](std::string_view delta, bool finished) {
+                                      if (!delta.empty()) tokens.push_back(std::string{delta});
+                                      if (finished) ++finished_cb;
+                                  });
+    ms.server->stop(); ms.server->join();
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.error_text.empty()) << res.error_text;
+    EXPECT_EQ(res.assistant.content, "ok");
+    ASSERT_EQ(res.assistant.tool_calls.size(), 1u);
+    EXPECT_EQ(res.assistant.tool_calls[0].id, "call_7");
+    EXPECT_EQ(res.assistant.tool_calls[0].name, "run_command");
+    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"({"cmd":"git status"})");
+    EXPECT_FALSE(res.assistant.tool_calls[0].malformed_json);
+    EXPECT_FALSE(res.tool_calls_malformed);
+    EXPECT_GT(tokens.size(), 0u);         // on_token fired per data payload, in wire order
+    EXPECT_EQ(finished_cb, 1);            // terminal callback exactly once
+}
+
+TEST(LlmClientIntegration, TransparentHttpProxyPath)
+{
+    const std::string sse = openai_sse({
+        R"({"choices":[{"delta":{"content":"via-proxy"}}]})",
+    });
+    auto proxy_ms = make_mock_server(sse);   // the "proxy" speaks SSE itself
+    ASSERT_NE(proxy_ms.port, 0);
+
+    // A bogus origin host that must NOT be dialed — the request line goes to
+    // the proxy in absolute form (transparent mode, http base_url).
+    ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:9999/v1/chat/completions";
+    prof.proxy_url = "http://127.0.0.1:" + std::to_string(proxy_ms.port);
+    prof.model = "mock-1"; prof.timeout_ms = 5000; prof.temperature = 0; prof.max_tokens = 8;
+
+    // HarnessConfig overlay is NOT consulted when per-profile proxy_url is set.
+    HarnessConfig cfg{}; cfg.proxy_url = "http://nope:1";
+    EXPECT_EQ(effective_proxy_url(cfg, prof), "http://127.0.0.1:" + std::to_string(proxy_ms.port));
+
+    int finished_cb = 0;
+    LlmClient client;
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])",
+                                  [&](std::string_view, bool finished) { if (finished) ++finished_cb; });
+    proxy_ms.server->stop(); proxy_ms.server->join();
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.error_text.empty()) << res.error_text;
+    EXPECT_EQ(res.assistant.content, "via-proxy");
+    EXPECT_EQ(finished_cb, 1);
+}
+
+TEST(LlmClientIntegration, FailFastOnWireAndSocks5OutOfScope)
+{
+    const std::string sse = openai_sse({
+        R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"bad","arguments":"{\"a\":"}}]}}]})",
+    });
+    auto ms = make_mock_server(sse);
+    ASSERT_NE(ms.port, 0);
+
+    ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 5000; prof.temperature = 0; prof.max_tokens = 16;
+
+    LlmClient client;
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+    ms.server->stop(); ms.server->join();
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.assistant.saw_error);
+    ASSERT_EQ(res.assistant.tool_calls.size(), 1u);
+    EXPECT_TRUE(res.assistant.tool_calls[0].malformed_json);
+    EXPECT_TRUE(res.tool_calls_malformed);                 // Fail-Fast tripwire on the result
+    EXPECT_EQ(res.assistant.tool_calls[0].name, "bad");
+    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"({"a":)");
+
+    // SOCKS5 URLs are typed out-of-scope errors in Wave 4.1, never a mis-dial.
+    ProviderProfile socks;
+    socks.name = "worker"; socks.base_url = "http://127.0.0.1:9999/v1/chat/completions";
+    socks.proxy_url = "socks5h://127.0.0.1:1080"; socks.model = "m"; socks.timeout_ms = 1000;
+    auto socks_res = client.post_stream(socks, R"([{"role":"user","content":"x"}])", {});
+    EXPECT_FALSE(socks_res.error_text.empty());
+    EXPECT_NE(socks_res.error_text.find("SOCKS5"), std::string::npos);
+}
+
+// --- 4. CONNECT tunnel handshake (https base_url through an http proxy) -------
+// Minimal raw TCP acceptor replying "HTTP/1.1 200 Connection established";
+// exercises the dial() CONNECT branch (proxy side bound on port 0).
+
+TEST(LlmClientIntegration, ConnectTunnelHandshakeThroughProxy)
+{
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ASSERT_GE(listen_fd, 0);
+    const int on = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+    socklen_t addr_len = sizeof(addr);
+    ::getsockname(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), &addr_len);
+    const std::uint16_t proxy_port = ::ntohs(addr.sin_port);
+    ASSERT_EQ(::listen(listen_fd, 4), 0);
+
+    std::atomic<bool> handled{false};
+    std::thread acceptor([listen_fd, &handled] {
+        struct sockaddr_in c {};
+        socklen_t clen = sizeof(c);
+        const int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&c), &clen, SOCK_CLOEXEC);
+        if (cfd < 0) return;
+        Fd g{cfd};
+        char buf[512];
+        std::string req;
+        struct timeval tv {}; tv.tv_sec = 1; tv.tv_usec = 0;
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        for (;;) {
+            const auto n = ::recv(cfd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<std::size_t>(n));
+            if (req.find("\r\n\r\n") != std::string::npos) break;
+        }
+        EXPECT_NE(req.find("CONNECT 127.0.0.1:443 HTTP/1.1\r\n"), std::string::npos);
+        send_all(cfd, "HTTP/1.1 200 Connection established\r\n\r\n");
+        handled.store(true);
+        // the client then closes: the post_stream budget expires harmlessly.
+    });
+
+    ProviderProfile prof;
+    prof.name = "worker"; prof.base_url = "https://127.0.0.1:443/v1/chat/completions";
+    prof.proxy_url = "http://127.0.0.1:" + std::to_string(proxy_port);
+    prof.model = "mock-1"; prof.timeout_ms = 2000; prof.temperature = 0; prof.max_tokens = 4;
+
+    LlmClient client;
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"x"}])", {});
+    acceptor.join();
+    ::close(listen_fd);
+
+    EXPECT_TRUE(handled.load()) << "CONNECT handshake was not performed";
+    // Tunnel established; no bytes beyond it, so post_stream reports the
+    // budget expiry (expected), not a crash or a mis-dial to the origin.
+    EXPECT_NE(res.error_text.find("no response bytes within the timeout budget"), std::string::npos);
+}
