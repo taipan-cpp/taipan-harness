@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// libs/harness_core — provider configuration model (Wave 4.1).
+// libs/taipan_llm — provider configuration model (Wave 4.1).
 //
 // `ProviderProfile` names one OpenAI-compatible `/v1/chat/completions`
 // endpoint (worker default + optional architect escalation profile, ROADMAP
@@ -15,8 +15,8 @@
 // it. No codec dependency at all in this header; networking lives only in
 // src/llm_client.cpp (INTENTS.md §2).
 
-#ifndef TAIPAN_HARNESS_PROVIDER_CONFIG_HPP
-#define TAIPAN_HARNESS_PROVIDER_CONFIG_HPP
+#ifndef TAIPAN_LLM_PROVIDER_CONFIG_HPP
+#define TAIPAN_LLM_PROVIDER_CONFIG_HPP
 
 #include <charconv>
 #include <cstdint>
@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-namespace taipan::harness {
+namespace taipan::llm {
 
 // One named provider endpoint for `POST /v1/chat/completions` (stream:true).
 struct ProviderProfile {
@@ -352,6 +352,6 @@ struct RawObject {
     return profile.api_key_env;
 }
 
-} // namespace taipan::harness
+} // namespace taipan::llm
 
-#endif // TAIPAN_HARNESS_PROVIDER_CONFIG_HPP
+#endif // TAIPAN_LLM_PROVIDER_CONFIG_HPP

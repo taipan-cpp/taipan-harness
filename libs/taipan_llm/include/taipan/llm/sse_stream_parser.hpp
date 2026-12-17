@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// libs/harness_core — streaming SSE parser for OpenAI-compatible `/v1/chat/completions`.
+// libs/taipan_llm — streaming SSE parser for OpenAI-compatible `/v1/chat/completions`.
 //
 // Accepts arbitrary inbound byte chunks from the network (`feed()`), extracts
 // `data: ...` events (including the terminal `data: [DONE]`), parses each delta
@@ -18,8 +18,8 @@
 //
 // Pure header on top of taipan::codec; no networking headers (INTENTS.md §2).
 
-#ifndef TAIPAN_HARNESS_SSE_STREAM_PARSER_HPP
-#define TAIPAN_HARNESS_SSE_STREAM_PARSER_HPP
+#ifndef TAIPAN_LLM_SSE_STREAM_PARSER_HPP
+#define TAIPAN_LLM_SSE_STREAM_PARSER_HPP
 
 #include "taipan/codec/event_stream.hpp"
 #include "taipan/codec/json_lexer.hpp"
@@ -34,7 +34,7 @@
 #include <string_view>
 #include <vector>
 
-namespace taipan::harness {
+namespace taipan::llm {
 
 // Token-level streaming callback type (deltas in wire order; `finished` flips
 // exactly once on [DONE] / end_stream). Owned here so the parser stays
@@ -398,6 +398,6 @@ inline auto SseParser::validate_arguments_json(std::string_view text) noexcept -
     return !tail.has_value();                       // no trailing garbage
 }
 
-} // namespace taipan::harness
+} // namespace taipan::llm
 
-#endif // TAIPAN_HARNESS_SSE_STREAM_PARSER_HPP
+#endif // TAIPAN_LLM_SSE_STREAM_PARSER_HPP

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// libs/harness_core/src/llm_client.cpp — streaming LLM client transport (Wave 4.1).
+// libs/taipan_llm/src/llm_client.cpp — streaming LLM client transport (Wave 4.1).
 //
-// The ONLY translation unit in libs/harness_core that includes OS networking
+// The ONLY translation unit in libs/taipan_llm that includes OS networking
 // headers (<sys/socket.h>, <netdb.h>, <sys/epoll.h>, <unistd.h>). INTENTS.md §2
 // keeps the networking surface out of the public headers; this file owns it.
 //
@@ -22,8 +22,8 @@
 // callback cannot be reordered by a reactor schedule: tokens surface in wire
 // order.
 
-#include "taipan/harness/llm_client.hpp"
-#include "taipan/harness/sse_stream_parser.hpp"
+#include "taipan/llm/llm_client.hpp"
+#include "taipan/llm/sse_stream_parser.hpp"
 
 #include <algorithm>
 #include <array>
@@ -52,7 +52,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-namespace taipan::harness {
+namespace taipan::llm {
 namespace {
 
 // --- tiny URL split (no URL library; base_url shapes are small and fixed) ----
@@ -415,4 +415,4 @@ auto LlmClient::post_stream(const ProviderProfile& profile, std::string_view mes
     return result;
 }
 
-} // namespace taipan::harness
+} // namespace taipan::llm

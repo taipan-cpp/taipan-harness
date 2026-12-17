@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// libs/harness_core/tests/test_llm_client.cpp — Wave 4.1 unit + integration tests.
+// libs/taipan_llm/tests/test_llm_client.cpp — Wave 4.1 unit + integration tests.
 //
 // Covers (ROADMAP Wave 4.1, INTENTS.md §2.2):
 //   * HarnessConfig parsing (worker + architect + per-profile/global proxy +
@@ -22,9 +22,9 @@
 // propagates the flag anyway through target_link_libraries and the non-rung
 // code compiles either way.
 
-#include "taipan/harness/llm_client.hpp"
-#include "taipan/harness/provider_config.hpp"
-#include "taipan/harness/sse_stream_parser.hpp"
+#include "taipan/llm/llm_client.hpp"
+#include "taipan/llm/provider_config.hpp"
+#include "taipan/llm/sse_stream_parser.hpp"
 #include "taipan/http1/server.hpp"
 #include "taipan/web/ports.hpp"
 
@@ -51,7 +51,7 @@
 
 #include <gtest/gtest.h>
 
-using namespace taipan::harness;
+using namespace taipan::llm;
 using namespace std::chrono_literals;
 
 namespace web = taipan::core;

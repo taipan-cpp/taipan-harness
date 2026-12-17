@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// libs/harness_core — streaming LLM client (Wave 4.1).
+// libs/taipan_llm — streaming LLM client (Wave 4.1).
 //
 // `LlmClient` posts `POST /v1/chat/completions` with `stream: true` to an
 // OpenAI-compatible endpoint described by a `ProviderProfile`, drives
@@ -20,11 +20,11 @@
 // AGENTS.md §4), so the streaming callback cannot be reordered by a reactor
 // schedule: tokens surface in wire order.
 
-#ifndef TAIPAN_HARNESS_LLM_CLIENT_HPP
-#define TAIPAN_HARNESS_LLM_CLIENT_HPP
+#ifndef TAIPAN_LLM_LLM_CLIENT_HPP
+#define TAIPAN_LLM_LLM_CLIENT_HPP
 
-#include "taipan/harness/provider_config.hpp"
-#include "taipan/harness/sse_stream_parser.hpp"
+#include "taipan/llm/provider_config.hpp"
+#include "taipan/llm/sse_stream_parser.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -32,7 +32,7 @@
 #include <string_view>
 #include <vector>
 
-namespace taipan::harness {
+namespace taipan::llm {
 
 // One user message in the request body (the Wave 4.1 client sends a single
 // user message; Wave 4.2 composes multi-turn history on top of this shape).
@@ -85,6 +85,6 @@ class LlmClient {
 // order, escaped via the same helper the config serializer uses).
 [[nodiscard]] auto chat_messages_json(const std::vector<ChatMessage>& msgs) -> std::string;
 
-} // namespace taipan::harness
+} // namespace taipan::llm
 
-#endif // TAIPAN_HARNESS_LLM_CLIENT_HPP
+#endif // TAIPAN_LLM_LLM_CLIENT_HPP
