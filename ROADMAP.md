@@ -1,41 +1,9 @@
-# ROADMAP.md — волны разработки `taipan-harness`
+# Дорожная карта `taipan-mcp` и `taipan-harness` (Этап 4)
 
-## Волна 0 — каркас монорепозитория (выполнено)
-- `CMakeLists.txt` + `CMakePresets.json` (`default`: `g++-16`,
-  `-std=c++26 -freflection -fsanitize=address,undefined`), `.gitignore`,
-  `AGENTS.md`, `INTENTS.md`, `ROADMAP.md`.
-- `taipan` через `FetchContent` (`FETCHCONTENT_SOURCE_DIR_TAIPAN` → `../taipan`
-  для мгновенной локальной сборки, фоллбэк GitHub). GoogleTest через
-  `FetchContent`. Целевые таргеты `taipan::codec/core/http1/http2/io::epoll`
-  подключаются без конфликтов, тесты/примеры `taipan` выключены.
-
-## Волна 1 — ядро C++26 MCP SDK (этот коммит)
-- `libs/taipan_mcp` (`taipan::mcp`, ALIAS-таргет `taipan_mcp`).
-- `taipan/mcp/json_rpc.hpp` — JSON-RPC 2.0 модели и диспетчер стандартных
-  методов MCP (`initialize`, `notifications/initialized`, `ping`, `tools/list`,
-  `tools/call`); NDJSON-фрейминг не знает про транспорт.
-- `taipan/mcp/tool_registry.hpp` — `registry.add_tool<ArgsStruct>(...)`:
-  `inputSchema` генерируется из P2996 (`std::meta::nonstatic_data_members_of`)
-  + P3394 (`taipan::openapi::*`), Fail-Fast парсинг `arguments` через
-  `taipan::codec::parse_into<ArgsStruct>`, результат сериализуется
-  `taipan::codec::to_json` в `CallToolResult.content [{type:"text", text:...}]`.
-- `taipan/mcp/transport.hpp` — абстрактный NDJSON-транспорт.
-- `taipan/mcp/stdio_transport.hpp` — `StdioTransport` поверх `std::istream` /
-  `std::ostream` (обёртка для `std::cin`/`std::cout`); полный цикл сессии
-  в памяти через `std::stringstream`.
-- Тесты `libs/taipan_mcp/tests/test_mcp_sdk.cpp`: автогенерация `inputSchema`,
-  полный цикл `initialize` → `tools/list` → `tools/call` (успех + Fail-Fast
-  `-32602` на невалидных аргументах + неизвестный инструмент `-32601`).
-- Коммит: `feat(mcp): initialize taipan-harness and implement C++26 MCP SDK core with P2996 tool schemas`.
-
-## Волна 2 — инструменты-сэмплы + история диалога (планируемо)
-- Базовый набор инструментов (echo, add, greet), `tools/call` на реальном
-  LLM-транспорте, контекст диалога `ConversationStore`.
-
-## Волна 3 — ресурсы/промпты + HTTP-транспорт (планируемо)
-- MCP `resources/list`, `prompts/list`, `stdio`-мост в `taipan::http1` /
-  `taipan::http2` SSE-эндпоинт.
-
-## Волна 4 — LSP-профиль и CI (планируемо)
-- JSON-RPC 2.0 LSP-слой над тем же `tool_registry`, `git subtree split
-  --prefix=libs/taipan_mcp` в `taipan-cpp/taipan-mcp`, CI-пресеты.
+- [x] **Волна 1 (`libs/taipan_mcp`):** Ядро MCP (JSON-RPC 2.0), рефлексивная генерация `inputSchema` из C++26 P2996 + P3394 и `StdioTransport` (10/10 тестов).
+- [x] **Волна 2 (`libs/taipan_mcp`):** Современный транспорт `StreamableHttpTransport` и живой `examples/mcp_demo_server` (14/14 тестов).
+- [x] **Волна 3 (`libs/taipan_mcp`):** MCP `Resources`, `Prompts`, строковое экранирование `CallToolResult` и эталонный `examples/realworld_mcp_server` (15/15 тестов).
+- [ ] **Волна 4.1 (`libs/harness_core`):** Мульти-провайдерный потоковый LLM-клиент (профили `worker` + `architect`, `base_url`, прокси `HTTP_PROXY`/`SOCKS5`) и потоковый SSE-парсер `tool_calls` с Fail-Fast проверкой JSON.
+- [ ] **Волна 4.2 (`libs/harness_core`):** Ядро агентского цикла, встроенные инструменты (`read_file`, `write_file`, `multi_edit`, `run_command` с `killpg`), «Цифровая овчарка» (`Watchdog Engine`: детектор 3 повторов ошибки/диффа, откат к зелёному чекпоинту и авто-эскалация `Worker → Architect`) и `Wave Queue`.
+- [ ] **Волна 4.3 (`taipan-harness` CLI/TUI + MCP Client):** Динамическое подключение внешних MCP-серверов (`stdio` и `Streamable HTTP`) из `taipan.json` и компактный консольный TUI.
+- [ ] **Волна 4.4 (Нативный голосовой интерфейс):** Push-to-Talk ввод с прямой линковкой C++ `whisper.cpp` и опциональный голосовой отчёт `--tts`.
