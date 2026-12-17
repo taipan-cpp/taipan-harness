@@ -52,6 +52,38 @@ namespace taipan::mcp {
 
 // --- JSON helpers -------------------------------------------------------------
 
+// JSON-string escaping shared by tool results, resource contents and prompt
+// messages: the MCP `text` field is ALWAYS a JSON string, even when the
+// handler returned a number or a JSON object (the raw `to_json` payload is
+// quoted/escaped here, e.g. `42` becomes `"42"`).
+[[nodiscard]] inline auto escape_json_text(std::string_view s) -> std::string
+{
+    std::string out;
+    out.reserve(s.size() + 4);
+    out += '"';
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                out += "\\u00";
+                out += "0123456789ABCDEF"[(c >> 4) & 0xF];
+                out += "0123456789ABCDEF"[c & 0xF];
+            } else {
+                out += static_cast<char>(c);
+            }
+        }
+    }
+    out += '"';
+    return out;
+}
+
 namespace detail {
 
 [[nodiscard]] inline auto escape_json(std::string_view s) -> std::string
@@ -269,7 +301,28 @@ class tool_registry {
                 }
                 auto r = handler(*std::move(parsed));
                 if (!r) return std::unexpected(mcp_error{-32602, r.error()});
-                return taipan::codec::to_json(*r);
+                // CallToolResult `text` is ALWAYS a valid JSON string (Wave-3
+                // contract, task 1). The raw `to_json` payload is normalised to
+                // exactly one JSON-string level here: a returned string's outer
+                // quotes are stripped before re-escaping (to_json already quoted
+                // it), a number/object is escaped as a whole — `42` becomes
+                // `"42"`, `"hello"` stays `"hello"`, `"a\"b\nc"` stays
+                // `"a\"b\nc"`. dispatch_request inserts the result verbatim.
+                // CallToolResult `text` is ALWAYS a valid JSON string (Wave-3
+                // contract, task 1) — exactly ONE JSON-string level. `to_json`
+                // of a std::string already carries outer quotes, so they are
+                // stripped before the single escape_json_text wrap; a number or
+                // object payload is escaped as a whole — `42` -> `"42"`,
+                // `"hello"` stays `"hello"`, `"a\"b\nc"` stays `"a\"b\nc"`.
+                // Exactly ONE JSON-string level (Wave-3 contract, task 1):
+                // `to_json` of a std::string already emits a complete JSON
+                // string (one escaping level) — insert it verbatim; a number
+                // /boolean/object payload is raw JSON text and gets wrapped
+                // once by escape_json_text (`42` -> `"42"`, `{"x":1}` ->
+                // `"{\"x\":1}"`). No second re-escape anywhere.
+                std::string raw = taipan::codec::to_json(*r);
+                if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') return raw;
+                return escape_json_text(raw);
             }});
     }
 

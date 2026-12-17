@@ -107,7 +107,14 @@ namespace detail {
 class streamable_http_transport
 {
   public:
-    explicit streamable_http_transport(const tool_registry& registry) noexcept : registry_{registry} {}
+    // The transport serves the POST /mcp + DELETE /mcp surfaces of one
+    // mcp_server (the Wave-3 aggregation of tools / resources / prompts). It
+    // OWNS its server (by value, moved in): a Wave-1/2 call site that hands a
+    // bare tool_registry gets an implicit mcp_server(tool_registry) temporary,
+    // which is moved into the member instead of being left dangling — that
+    // lifetime bug is exactly what ASan flagged as stack-use-after-return in
+    // tool_registry::empty() on the live Http1Server tests.
+    explicit streamable_http_transport(mcp_server server) noexcept : server_{std::move(server)} {}
 
     // Registers the POST /mcp + DELETE /mcp middleware on `router`. The router
     // stores the closure; this transport must outlive the router. Idempotent.
@@ -181,7 +188,7 @@ class streamable_http_transport
                 404, R"({"error":"Not Found: unknown Mcp-Session-Id"})");
         }
 
-        const std::optional<std::string> response = dispatch_request(registry_, body);
+        const std::optional<std::string> response = dispatch_request(server_, body);
         taipan::core::RawResponse out =
             response ? taipan::core::json_response(200, *response)
                      : taipan::core::RawResponse{200, {{"Content-Type", "application/json"}}, ""};
@@ -212,7 +219,7 @@ class streamable_http_transport
         return out;
     }
 
-    const tool_registry& registry_;
+    mcp_server server_;
     std::map<std::string, bool> sessions_;
     bool attached_{false};
 };

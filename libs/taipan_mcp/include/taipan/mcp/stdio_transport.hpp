@@ -11,6 +11,8 @@
 
 #include "taipan/mcp/json_rpc.hpp"
 #include "taipan/mcp/transport.hpp"
+#include "taipan/mcp/resource_registry.hpp"
+#include "taipan/mcp/prompt_registry.hpp"
 
 #include <iostream>
 #include <istream>
@@ -53,15 +55,24 @@ class stdio_transport final : public transport
 };
 
 // One-shot in-memory session step: read one NDJSON request from `tr`, dispatch
-// it against `registry`, write the response line back (notifications produce no
-// output). Returns whether a request line was read at all.
-inline auto serve_one_line(const tool_registry& registry, transport& tr) -> bool
+// it against `server` (Wave-3 aggregated registries), write the response line
+// back (notifications produce no output). Returns whether a request line was
+// read at all.
+inline auto serve_one_line(const mcp_server& server, transport& tr) -> bool
 {
     auto line = tr.receive_line();
     if (!line) return false;
-    auto response = dispatch_request(registry, *line);
+    auto response = dispatch_request(server, *line);
     if (response) tr.send(*response);
     return true;
+}
+
+// Wave-1/2 compatibility shim: a bare tool_registry implicitly builds an
+// mcp_server with tools attached and no resources/prompts.
+[[nodiscard]] inline auto serve_one_line(const tool_registry& registry, transport& tr) -> bool
+{
+    mcp_server srv{registry};
+    return serve_one_line(srv, tr);
 }
 
 } // namespace taipan::mcp

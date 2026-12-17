@@ -15,6 +15,8 @@
 #include "taipan/mcp/json_rpc.hpp"
 #include "taipan/mcp/stdio_transport.hpp"
 #include "taipan/mcp/tool_registry.hpp"
+#include "taipan/mcp/resource_registry.hpp"
+#include "taipan/mcp/prompt_registry.hpp"
 
 #include <gtest/gtest.h>
 
@@ -199,7 +201,7 @@ TEST(McpSdk, FullSessionInitializeToolsListToolsCall)
     std::istringstream in_add{R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add","arguments":{"a":7,"b":6}}})"};
     stdio_transport tr4{in_add, out};
     EXPECT_TRUE(serve_one_line(reg, tr4));
-    EXPECT_NE(out.str().find(R"("text":13})"), std::string::npos);
+    EXPECT_NE(out.str().find(R"("text":"13"})"), std::string::npos);
 }
 
 TEST(McpSdk, FullSessionInvalidArgumentsAndUnknownToolAndNotification)
@@ -238,7 +240,7 @@ TEST(McpSdk, FullSessionInvalidArgumentsAndUnknownToolAndNotification)
 TEST(McpSdk, DispatchUnknownMethodIsMinus32601AndMalformedIsMinus32700)
 {
     const tool_registry reg = make_registry();
-    auto r404 = dispatch_request(reg, R"({"jsonrpc":"2.0","id":9,"method":"resources/list","params":{}})");
+    auto r404 = dispatch_request(reg, R"({"jsonrpc":"2.0","id":9,"method":"foo/bar","params":{}})");
     ASSERT_TRUE(r404);
     EXPECT_NE(r404->find(R"("code":-32601)"), std::string::npos);
     EXPECT_NE(r404->find(R"("id":9)"), std::string::npos);
@@ -247,6 +249,83 @@ TEST(McpSdk, DispatchUnknownMethodIsMinus32601AndMalformedIsMinus32700)
     ASSERT_TRUE(rparse);
     EXPECT_NE(rparse->find(R"("code":-32700)"), std::string::npos);
 }
+
+
+// --- Wave 3: smoke-verified end-to-end driver (file-scope DTOs only) ---
+static void w3_check(bool cond, const char* tag) { if (!cond) throw std::runtime_error(tag); }
+
+struct W3EchoArgs { std::string text; };
+struct W3AddArgs { [[=taipan::openapi::min_val{0}, =taipan::openapi::max_val{1000000}]] int a; [[=taipan::openapi::min_val{0}, =taipan::openapi::max_val{1000000}]] int b; };
+struct W3DraftArgs { [[=taipan::openapi::min_length{1}]] std::string topic; std::optional<std::string> tone; };
+
+static void check(bool cond, const char* tag)
+{
+    if (!cond) throw std::runtime_error(tag);
+}
+
+static int w3_run_smoke()
+{
+    tool_registry tr;
+    tr.add_tool<W3EchoArgs>("echo", "Echo the text back.", [](const W3EchoArgs& a) -> std::expected<std::string, std::string> { return a.text; });
+    tr.add_tool<W3AddArgs>("add", "Add two integers.", [](const W3AddArgs& a) -> std::expected<int, std::string> { return a.a + a.b; });
+    mcp_server srv{tr};
+    resource_registry rr;
+    rr.add_resource("taipan://articles/feed", "feed", "Article feed", "application/json",
+                    [](std::string_view) -> std::expected<std::string, mcp_error> { return "[{\"slug\":\"x\"}]"; });
+    rr.add_resource("taipan://docs/architecture", "architecture", "API description", "text/markdown",
+                    [](std::string_view) -> std::expected<std::string, mcp_error> { return "MCP server.\nLine2 \"quoted\"."; });
+    rr.add_resource("taipan://articles/{slug}", "article", "One article", "application/json",
+                    [](std::string_view uri) -> std::expected<std::string, mcp_error> { return std::string{"{\"uri\":"} + std::string{uri} + "}"; });
+    srv.attach(rr);
+    prompt_registry pr;
+    pr.add_prompt<W3DraftArgs>("draft_article_prompt", "Draft an article.",
+                             [](const W3DraftArgs& a) -> std::expected<std::string, mcp_error> {
+                                 if (a.tone) return *a.tone + " draft about " + a.topic;
+                                 return std::string{"draft about "} + a.topic;
+                             });
+    srv.attach(pr);
+
+    auto r1 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+    check(r1 && r1->find(R"("capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false},"prompts":{"listChanged":false})") != std::string::npos, "r1");
+
+    auto r2 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"a":7,"b":6}}})");
+    check(r2 && r2->find(R"("content":[{"type":"text","text":"13"}])") != std::string::npos, "r2");
+
+    auto r3 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"a\"b\nc"}}})");
+    check(r3 && r3->find(R"(a\"b\nc)") != std::string::npos, "r3");
+
+    auto r4 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":4,"method":"resources/list","params":{}})"),
+         r5 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"taipan://articles/feed"}})"),
+         r6 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"taipan://articles/my-post"}})"),
+         r7 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":7,"method":"prompts/list","params":{}})"),
+         r8 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":8,"method":"prompts/get","params":{"name":"draft_article_prompt","arguments":{"topic":"waves"}}})");
+    check(r4 && r4->find(R"("resources":[{"uri":"taipan://articles/feed")") != std::string::npos, "r4");
+    check(r5 && r5->find(R"("uri":"taipan://articles/feed","mimeType":"application/json","text":"[{\"slug\":\"x\"}]")") != std::string::npos, "r5");
+    check(r6 && r6->find(R"("uri":"taipan://articles/my-post")") != std::string::npos, "r6");
+    check(r7 && r7->find(R"("name":"draft_article_prompt")") != std::string::npos && r7->find(R"("type":"string")") != std::string::npos, "r7");
+    check(r8 && r8->find(R"(text":"draft about waves")") != std::string::npos && r8->find(R"("role":"user")") != std::string::npos, "r8");
+
+    auto r9 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":9,"method":"prompts/get","params":{"name":"nope","arguments":{}}})");
+    check(r9 && r9->find(R"("code":-32601)") != std::string::npos, "r9");
+    auto r10 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"taipan://nothing"}})");
+    check(r10 && r10->find(R"("code":-32602)") != std::string::npos, "r10");
+    auto r11 = dispatch_request(tr, R"({"jsonrpc":"2.0","id":11,"method":"ping","params":{}})");
+    check(r11 && r11->find(R"("result":{})") != std::string::npos, "r11");
+
+    auto r12 = dispatch_request(srv, R"({"jsonrpc":"2.0","id":12,"method":"prompts/get","params":{"name":"draft_article_prompt","arguments":{"topic":"","tone":"bold"}}})");
+    check(r12 && r12->find(R"("code":-32602)") != std::string::npos, "r12");
+
+    std::istringstream in{R"({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"echo","arguments":{"text":"ok"}}})"};
+    std::ostringstream out;
+    stdio_transport tr2{in, out};
+    mcp_server srv2{tr};
+    check(serve_one_line(srv2, tr2), "serve");
+    check(out.str().find(R"("text":"ok")") != std::string::npos, "stdio text");
+    return 0;
+}
+
+
+TEST(McpSdkWave3, SmokeVerifiedEndToEnd) { ASSERT_EQ(w3_run_smoke(), 0); }
 
 // --- Wave 2: StreamableHttpTransport unit contract (no server, serve() only) ----
 
@@ -419,6 +498,13 @@ TEST(McpSdk, StreamableHttpTransportContractErrors)
 // Raw POSIX sockets live only in this consumer test TU (the library layer stays
 // sterile — INTENTS.md §1); the pattern is copied from the taipan http1
 // transport acceptance suite.
+
+// --- Wave 3 scenario: realworld::core domain from the connected taipan SDK (as-is) ---
+#include "realworld/core/auth_token.hpp"
+#include "realworld/core/dto.hpp"
+#include "realworld/core/in_memory.hpp"
+#include "realworld/core/slug.hpp"
+#include "realworld/core/use_cases.hpp"
 
 #include <chrono>
 #include <csignal>
