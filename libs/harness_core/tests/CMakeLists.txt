@@ -13,6 +13,22 @@ cmake_minimum_required(VERSION 3.30)
 
 add_executable(test_microkernel test_microkernel.cpp)
 
+add_executable(test_agent_loop test_agent_loop.cpp)
+
+target_link_libraries(test_agent_loop PRIVATE
+    taipan::harness
+    taipan::llm      # post_stream against the live mock (worker + architect)
+    taipan::http1    # Wave 4.2c integration: Http1Server mock on port 0
+    GTest::gtest_main
+)
+
+target_compile_features(test_agent_loop PRIVATE cxx_std_26)
+set_target_properties(test_agent_loop PROPERTIES
+    CXX_EXTENSIONS OFF
+)
+
+gtest_discover_tests(test_agent_loop)
+
 target_link_libraries(test_microkernel PRIVATE
     taipan::harness
     GTest::gtest_main

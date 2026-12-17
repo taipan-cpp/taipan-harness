@@ -72,14 +72,24 @@ struct run_command_args {
 
 // --- Tool executor registry ----------------------------------------------------
 
+/// Neutral tool contract (namespace taipan::harness): a name -> executor map.
+/// An executor is `std::expected<std::string, std::string>(std::string_view
+/// arguments_json)`. Wave 4.2c adds an optional `input_schema` (JSON text) so
+/// the AgentLoop can pass the registered tools' schemas to the worker LLM —
+/// the registry stays reflection-free; schema strings are owner by the caller.
 class ToolExecutorRegistry {
   public:
     using executor_t = std::function<std::expected<std::string, std::string>(std::string_view)>;
 
-    void add_tool(std::string name, executor_t executor)
+    struct ToolInfo {
+        std::string name;
+        std::string input_schema;   // JSON text (may be empty)
+    };
+
+    void add_tool(std::string name, executor_t executor, std::string input_schema = {})
     {
         if (name.empty()) return;
-        entries_[std::move(name)] = std::move(executor);
+        entries_[std::move(name)] = Entry{std::move(executor), std::move(input_schema)};
     }
 
     [[nodiscard]] auto call(std::string_view name, std::string_view arguments_json) const
@@ -87,7 +97,7 @@ class ToolExecutorRegistry {
     {
         auto it = entries_.find(std::string{name});
         if (it == entries_.end()) return std::unexpected("unknown tool: " + std::string{name});
-        return it->second(arguments_json);
+        return it->second.executor(arguments_json);
     }
 
     [[nodiscard]] auto names() const -> std::vector<std::string>
@@ -98,10 +108,22 @@ class ToolExecutorRegistry {
         return out;
     }
 
+    [[nodiscard]] auto tools() const -> std::vector<ToolInfo>
+    {
+        std::vector<ToolInfo> out;
+        out.reserve(entries_.size());
+        for (const auto& [name, e] : entries_) out.push_back(ToolInfo{name, e.input_schema});
+        return out;
+    }
+
     [[nodiscard]] auto empty() const noexcept -> bool { return entries_.empty(); }
 
   private:
-    std::unordered_map<std::string, executor_t> entries_;
+    struct Entry {
+        executor_t executor;
+        std::string input_schema;
+    };
+    std::unordered_map<std::string, Entry> entries_;
 };
 
 // --- Builtin tools plugin ------------------------------------------------------

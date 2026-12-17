@@ -15,14 +15,20 @@
 
 cmake_minimum_required(VERSION 3.30)
 
-add_library(taipan_harness_core STATIC src/context.cpp src/builtin_tools.cpp)
+add_library(taipan_harness_core STATIC
+    src/context.cpp src/builtin_tools.cpp
+    src/git_utils.cpp src/watchdog_plugin.cpp src/agent_loop.cpp src/wave_queue.cpp)
 add_library(taipan::harness ALIAS taipan_harness_core)
 
 target_include_directories(taipan_harness_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 
-target_link_libraries(taipan_harness_core PUBLIC taipan::codec)
+target_link_libraries(taipan_harness_core PUBLIC
+    taipan::codec
+    taipan::llm      # AgentLoop: taipan::llm::LlmClient / HarnessConfig (Wave 4.2c)
+    taipan::watchdog # WatchdogPlugin wraps taipan::watchdog::WatchdogEngine
+)
 
 # The microkernel header carries zero reflected types and compiles instantly,
 # but src/builtin_tools.cpp pays the -freflection cost for parse_into<Args>

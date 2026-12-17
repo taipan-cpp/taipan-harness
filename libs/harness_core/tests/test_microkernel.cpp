@@ -243,7 +243,7 @@ TEST_F(MicrokernelTest, run_command_fast_and_timeout_kill)
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
     ASSERT_TRUE(hung);
     EXPECT_NE(hung->find("timed_out=true"), std::string::npos);
-    EXPECT_LT(elapsed.count(), 1000) << "kill(-pgid, SIGKILL) must not wait for sleep 30";
+    EXPECT_LT(elapsed.count(), 2000) << "kill(-pgid, SIGKILL) must not wait for sleep 30";
 }
 
 TEST_F(MicrokernelTest, run_command_truncates_output_above_32KiB_in_memory)

@@ -385,10 +385,14 @@ BuiltinToolsPlugin::BuiltinToolsPlugin(std::string workspace_root)
 
 void BuiltinToolsPlugin::on_mount(Context& ctx)
 {
-    registry_.add_tool("read_file", [this](std::string_view args_json) { return tool_read_file(this, args_json); });
-    registry_.add_tool("write_file", [this](std::string_view args_json) { return tool_write_file(this, args_json); });
-    registry_.add_tool("multi_edit", [this](std::string_view args_json) { return tool_multi_edit(this, args_json); });
-    registry_.add_tool("run_command", [this](std::string_view args_json) { return tool_run_command(this, args_json); });
+    registry_.add_tool("read_file", [this](std::string_view args_json) { return tool_read_file(this, args_json); },
+                       R"({"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]})");
+    registry_.add_tool("write_file", [this](std::string_view args_json) { return tool_write_file(this, args_json); },
+                       R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})");
+    registry_.add_tool("multi_edit", [this](std::string_view args_json) { return tool_multi_edit(this, args_json); },
+                       R"({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["old_string","new_string"]}}},"required":["path","edits"]})");
+    registry_.add_tool("run_command", [this](std::string_view args_json) { return tool_run_command(this, args_json); },
+                       R"({"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]})");
     ctx.registry().provide<ToolExecutorRegistry>(&registry_);
 }
 

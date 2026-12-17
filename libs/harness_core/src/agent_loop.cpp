@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MIT
+// libs/harness_core/src/agent_loop.cpp — Wave 4.2c dual-LLM agent loop.
+//
+// Fail-Fast discipline (ROADMAP Wave 4.1 §3 kept by Wave 4.2c): a malformed
+// tool_call (arguments_json is not one complete JSON value after the stream
+// ends) NEVER reaches the tool — the diagnostics go straight back to the
+// worker model as a user message and the loop continues.
+//
+// Watchdog escalation (Wave 4.2c): identical consecutive error steps trip the
+// WatchdogPlugin (default threshold 3). The plugin emits WatchdogAlertEvent on
+// the bus; this loop either escalates once to the `architect` profile with a
+// compressed dump (wave goal + last git diff + error text) and keeps the wave
+// alive, or — no architect configured, or the loop is stuck AGAIN after the
+// hint — rolls back to the wave checkpoint and aborts with a short report.
+//
+// Transport: taipan::llm (blocking post_stream with one timeout budget per
+// request — INTENTS.md §2.2, no blocking call without a timeout).
+
+#include "taipan/harness/agent_loop.hpp"
+
+#include "taipan/harness/git_utils.hpp"
+#include "taipan/harness/watchdog_plugin.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdio>
+#include <expected>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace taipan::harness {
+namespace {
+
+[[nodiscard]] auto load_instruction_file(const std::filesystem::path& p) -> std::string
+{
+    // Bounded read (INTENTS.md §3: no oversized logs) — 64 KiB per instruction
+    // file is plenty for AGENTS.md / INTENTS.md and caps runaway repos.
+    constexpr std::size_t kMaxBytes = 64UL << 10;
+    std::ifstream in{p, std::ios::binary};
+    if (!in) return {};
+    std::string out;
+    out.reserve(4096);
+    char buf[4096];
+    while (in && out.size() < kMaxBytes) {
+        in.read(buf, static_cast<std::streamsize>(std::min(sizeof(buf), kMaxBytes - out.size())));
+        out.append(buf, static_cast<std::size_t>(in.gcount()));
+    }
+    if (out.size() > kMaxBytes) out.resize(kMaxBytes);
+    return out;
+}
+
+} // namespace
+
+AgentLoop::AgentLoop(Context& ctx, ToolExecutorRegistry& tools, Config cfg)
+    : ctx_{ctx}, tools_{tools}, cfg_{std::move(cfg)}
+{
+    // The alert subscription lives on the context bus for the loop's lifetime
+    // (the context outlives the AgentLoop in every caller — WaveQueue builds a
+    // fresh context per wave; the tests dispose after the loop is destroyed).
+    ctx_.subscribe<WatchdogAlertEvent>([this](const WatchdogAlertEvent& e) {
+        ++alert_count_;
+        last_alert_ = e;
+    });
+}
+
+AgentLoop::~AgentLoop() = default;
+
+auto AgentLoop::system_message(std::string_view goal) const -> std::string
+{
+    const auto root = std::filesystem::path{cfg_.repo_dir};
+    const auto agents = load_instruction_file(root / "AGENTS.md");
+    const auto intents = load_instruction_file(root / "INTENTS.md");
+
+    std::string out;
+    out.reserve(agents.size() + intents.size() + tools_text().size() + 512);
+    out += "Project instructions (AGENTS.md):\n";
+    out += agents.empty() ? "(no AGENTS.md found in the project root)" : agents;
+    out += "\n\nProject intents (INTENTS.md):\n";
+    out += intents.empty() ? "(no INTENTS.md found in the project root)" : intents;
+    out += "\n\nAvailable tools (name: inputSchema JSON):\n";
+    out += tools_text();
+    out += "\nCall a tool by returning a tool_call; otherwise answer the user with the wave report.";
+    return out;
+}
+
+auto AgentLoop::tools_text() const -> std::string
+{
+    std::string out;
+    for (const auto& tool : tools_.tools()) {
+        out += "- " + tool.name + ": " + (tool.input_schema.empty() ? "{}" : tool.input_schema) + "\n";
+    }
+    return out;
+}
+
+auto AgentLoop::messages_json() const -> std::string
+{
+    return taipan::llm::chat_messages_json(history_);
+}
+
+auto AgentLoop::post_worker(std::string_view messages_json) -> taipan::llm::LlmResult
+{
+    // One timeout budget per request (INTENTS.md §2.2). on_token is empty:
+    // Wave 4.2c consumes the accumulated assistant message, not the tokens.
+    return client_.post_stream(cfg_.profiles.worker, messages_json, {});
+}
+
+auto AgentLoop::post_architect(std::string_view user_text) -> std::expected<std::string, std::string>
+{
+    if (!cfg_.profiles.architect) return std::unexpected("no architect profile configured");
+    const std::vector<taipan::llm::ChatMessage> msgs{{{"user", std::string{user_text}}}};
+    auto res = client_.post_stream(*cfg_.profiles.architect, taipan::llm::chat_messages_json(msgs), {});
+    if (res.http_status != 200 || !res.error_text.empty()) {
+        return std::unexpected("architect: " + res.error_text);
+    }
+    if (res.tool_calls_malformed) return std::unexpected("architect: malformed tool call in reply");
+    return res.assistant.content;
+}
+
+auto AgentLoop::git_diff() const -> std::string
+{
+    return git::diff_text(cfg_.repo_dir);
+}
+
+void AgentLoop::record_step(std::string_view error_text)
+{
+    // Empty error_text == progress: the hash changes and the watchdog counter
+    // resets (taipan::watchdog semantics). The diff rides the event so the
+    // plugin and the escalation dump see the same working-tree state.
+    ctx_.bus().emit(StepCompletedEvent{std::string{error_text}, git_diff(), wave_goal_});
+}
+
+auto AgentLoop::handle_alerts() -> std::expected<void, std::string>
+{
+    while (alert_count_ > 0) {
+        --alert_count_;
+        const auto& a = last_alert_;
+        const bool no_architect = !cfg_.profiles.architect.has_value();
+
+        // No architect, or the wave is stuck AGAIN after the one hint: the
+        // safe path is the git checkpoint rollback + a short abort report.
+        if (no_architect || escalated_once_) {
+            const auto rb = taipan::watchdog::WatchdogEngine::rollback_to_checkpoint(cfg_.repo_dir, checkpoint_hash_);
+            if (!rb) {
+                return std::unexpected("watchdog abort: " + a.summary + "; rollback failed: " + rb.error());
+            }
+            return std::unexpected("watchdog abort: " + a.summary + "; rolled back to " + std::string{checkpoint_hash_});
+        }
+
+        // First alert with an architect configured: one compressed-dump
+        // escalation, then keep the worker loop alive (Wave 4.2c plan).
+        escalated_once_ = true;
+        const std::string dump = "WATCHDOG ESCALATION for wave: " + a.wave_goal +
+                                 "\nlast git diff:\n" + a.git_diff +
+                                 "\nerror text:\n" + a.error_text +
+                                 "\nGive the worker one short corrective hint.";
+        auto hint = post_architect(dump);
+        if (!hint) {
+            // Architect unreachable: do NOT keep looping — rollback and stop.
+            const auto rb = taipan::watchdog::WatchdogEngine::rollback_to_checkpoint(cfg_.repo_dir, checkpoint_hash_);
+            if (!rb) {
+                return std::unexpected("watchdog abort: " + a.summary + "; architect unreachable: " + hint.error());
+            }
+            return std::unexpected("watchdog abort: " + a.summary + "; architect unreachable: " + hint.error() +
+                                   "; rolled back to " + std::string{checkpoint_hash_});
+        }
+        // The hint re-enters the worker conversation verbatim (compressed).
+        history_.push_back(taipan::llm::ChatMessage{"user", "ARCHITECT HINT (watchdog digest: " + a.summary + "): " + *hint});
+    }
+    return {};
+}
+
+auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> std::expected<std::string, std::string>
+{
+    wave_goal_ = std::string{goal};
+    checkpoint_hash_ = std::string{checkpoint_hash};
+    alert_count_ = 0;
+    escalated_once_ = false;
+    last_alert_ = {};
+    history_.clear();
+
+    history_.push_back(taipan::llm::ChatMessage{"system", system_message(goal)});
+    history_.push_back(taipan::llm::ChatMessage{"user", std::string{"Wave goal: "} + std::string{goal}});
+
+    for (int turn = 0; turn < cfg_.max_turns; ++turn) {
+        auto res = post_worker(messages_json());
+        if (res.http_status != 200 || !res.error_text.empty()) {
+            return std::unexpected("llm transport error: " + res.error_text);
+        }
+
+        // Fail-Fast gate (Wave 4.1 §3, kept by 4.2c): a malformed tool_call
+        // never reaches the tool — the model gets the diagnostics and retries.
+        bool malformed = res.tool_calls_malformed;
+        for (const auto& tc : res.assistant.tool_calls) {
+            if (tc.malformed_json) malformed = true;
+        }
+        if (malformed) {
+            std::string diag;
+            for (const auto& tc : res.assistant.tool_calls) {
+                if (tc.malformed_json) {
+                    diag += "tool_call " + tc.name + " arguments " + tc.arguments_json +
+                            ": malformed JSON — the Fail-Fast parser rejected the arguments "
+                            "(do NOT call the tool; fix the JSON and retry).\n";
+                }
+            }
+            if (diag.empty()) {
+                diag = "the last tool_call arguments failed Fail-Fast JSON validation "
+                       "(malformed JSON); fix the arguments JSON and retry the call.";
+            }
+            history_.push_back(taipan::llm::ChatMessage{"user", "TOOL ERROR: " + diag});
+            continue;
+        }
+
+        if (!res.assistant.content.empty()) {
+            history_.push_back(taipan::llm::ChatMessage{"assistant", res.assistant.content});
+        }
+        if (res.assistant.tool_calls.empty()) {
+            // No tool calls — the wave's report is the assistant content.
+            return res.assistant.content;
+        }
+
+        for (const auto& tc : res.assistant.tool_calls) {
+            auto r = tools_.call(tc.name, tc.arguments_json);
+            if (!r) {
+                record_step(r.error());
+                history_.push_back(taipan::llm::ChatMessage{"tool", "error: " + r.error()});
+            } else {
+                record_step("");
+                history_.push_back(taipan::llm::ChatMessage{"tool", r.value()});
+            }
+            // An alert may have fired during record_step (synchronous bus):
+            // escalate once, or rollback + abort the wave.
+            if (auto h = handle_alerts(); !h) return std::unexpected(h.error());
+        }
+    }
+    return std::unexpected("max turns reached (" + std::to_string(cfg_.max_turns) + ")");
+}
+
+} // namespace taipan::harness
