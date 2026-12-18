@@ -66,6 +66,7 @@ class AgentLoop {
   private:
     [[nodiscard]] auto system_message(std::string_view goal) const -> std::string;
     [[nodiscard]] auto tools_text() const -> std::string;
+    [[nodiscard]] auto tools_json() const -> std::string;
     [[nodiscard]] auto messages_json() const -> std::string;
     [[nodiscard]] auto post_worker(std::string_view messages_json) -> taipan::llm::LlmResult;
     [[nodiscard]] auto post_architect(std::string_view user_text) -> std::expected<std::string, std::string>;

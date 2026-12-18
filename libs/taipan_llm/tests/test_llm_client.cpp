@@ -306,7 +306,133 @@ TEST(SseParser, EmptyArgumentsAreLegalAndResetBetweenStreams)
     EXPECT_TRUE(p.message().tool_calls.empty());
 }
 
-// --- 3. Live integration: taipan::http1::Http1Server on port 0 ----------------
+// Raw one-shot TCP mock that captures the request body verbatim (used by the
+// OpenAI tools / tool_choice / tool_call_id assertions below): accepts ONE
+// connection, drains the request headers, reads exactly Content-Length body
+// bytes into `captured_body`, replies the fixed SSE body and closes. The
+// worker thread is returned to the caller for an explicit join (ASan-clean:
+// no detached threads, no fd leaks).
+
+struct RawCapture {
+    std::uint16_t port{0};
+    std::thread worker;
+};
+
+[[nodiscard]] static auto make_raw_capture_server(const std::string& sse, std::string& captured_body) -> RawCapture
+{
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) throw std::runtime_error("raw capture mock: socket() failed");
+    const int on = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    if (::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(listen_fd);
+        throw std::runtime_error("raw capture mock: bind() failed");
+    }
+    socklen_t addr_len = sizeof(addr);
+    ::getsockname(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), &addr_len);
+    const std::uint16_t port = ::ntohs(addr.sin_port);
+    if (::listen(listen_fd, 4) < 0) {
+        ::close(listen_fd);
+        throw std::runtime_error("raw capture mock: listen() failed");
+    }
+
+    RawCapture rc;
+    rc.port = port;
+    rc.worker = std::thread{[listen_fd, &sse, &captured_body] {
+        struct ListenGuard { int fd; ~ListenGuard() noexcept { ::close(fd); } } lg{listen_fd};
+        struct sockaddr_in c {};
+        socklen_t clen = sizeof(c);
+        const int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&c), &clen, SOCK_CLOEXEC);
+        if (cfd < 0) return;
+        struct ConnGuard { int fd; ~ConnGuard() noexcept { ::close(fd); } } cg{cfd};
+        char buf[4096];
+        std::string req;
+        struct timeval tv {};
+        tv.tv_sec = 2; tv.tv_usec = 0;
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        for (;;) {
+            const int n = ::recv(cfd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<std::size_t>(n));
+            if (req.find("\r\n\r\n") != std::string::npos) break;
+        }
+        const auto head_end = req.find("\r\n\r\n");
+        if (head_end != std::string::npos) {
+            std::string_view headers{req};
+            headers = headers.substr(0, head_end);
+            std::size_t cl = 0;
+            for (std::size_t i = 0; i + 14 <= headers.size(); ) {
+                const auto nl = headers.find("\r\n", i);
+                const auto line = headers.substr(i, nl - i);
+                if (line.starts_with("Content-Length:") || line.starts_with("content-length:")) {
+                    auto digits = line.substr(15);
+                    while (!digits.empty() && (digits.front() == ' ' || digits.front() == '\t')) digits.remove_prefix(1);
+                    std::from_chars(digits.data(), digits.data() + digits.size(), cl);
+                    break;
+                }
+                if (nl == std::string_view::npos) break;
+                i = nl + 2;
+            }
+            const std::size_t body_start = head_end + 4;
+            while (req.size() - body_start < cl) {
+                const int n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<std::size_t>(n));
+            }
+            if (body_start + cl <= req.size()) captured_body = req.substr(body_start, cl);
+        }
+        std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                           "Connection: close\r\nContent-Length: " + std::to_string(sse.size()) + "\r\n\r\n";
+        const std::string resp = head + sse;
+        for (int sent = 0; sent < static_cast<int>(resp.size()); ) {
+            const int r = ::send(cfd, resp.data() + sent, static_cast<int>(resp.size()) - sent, MSG_NOSIGNAL);
+            if (r <= 0) break;
+            sent += r;
+        }
+    }};
+    return rc;
+}
+
+TEST(LlmClientIntegration, PostStreamSendsToolsArrayAndToolChoice)
+{
+    const std::string sse = openai_sse({R"({"choices":[{"delta":{"content":"ok"}}]})"});
+    std::string captured_body;
+    auto cap = make_raw_capture_server(sse, captured_body);
+    ASSERT_NE(cap.port, 0);
+
+    ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(cap.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
+
+    LlmClient client;
+    const std::string tools_json = R"([{"type":"function","function":{"name":"run_command","description":"run","parameters":{}}}])";
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {}, tools_json);
+    if (cap.worker.joinable()) cap.worker.join();
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.error_text.empty()) << res.error_text;
+    EXPECT_NE(captured_body.find("\"tools\":["), std::string::npos) << captured_body;
+    EXPECT_NE(captured_body.find("\"tool_choice\":\"auto\""), std::string::npos) << captured_body;
+}
+
+TEST(LlmClient, ChatMessagesJsonSerializesToolCallIdAndToolCalls)
+{
+    const std::vector<ChatMessage> msgs = {
+        {.role = "user", .content = "ping"},
+        {.role = "assistant", .content = "calling", .tool_calls_json = R"([{"id":"call_9","type":"function","function":{"name":"echo","arguments":"{}"}}])"},
+        {.role = "tool", .content = "echo: ok", .tool_call_id = "call_9"},
+    };
+    const auto json = chat_messages_json(msgs);
+    EXPECT_NE(json.find("\"role\":\"tool\""), std::string::npos);
+    EXPECT_NE(json.find("\"tool_call_id\":\"call_9\""), std::string::npos) << json;
+    EXPECT_NE(json.find("\"tool_calls\":[{\"id\":\"call_9\""), std::string::npos) << json;
+    EXPECT_NE(json.find("\"role\":\"assistant\""), std::string::npos);
+}
 
 TEST(LlmClientIntegration, DirectMockServerStreamingToolCalls)
 {

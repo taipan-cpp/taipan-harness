@@ -364,7 +364,7 @@ struct DialOutcome { int fd{-1}; std::string error; };
 // --- request line + body builder ---------------------------------------------
 [[nodiscard]] auto build_request(const UrlParts& target, const ProviderProfile& profile,
                                  std::string_view messages_json, std::string_view api_key,
-                                 bool via_proxy) -> std::string
+                                 bool via_proxy, std::string_view tools_json) -> std::string
 {
     std::string req;
     // Request line: origin-form (RFC 9112 §3.2.2) — the Wave-4.1 proxy mode is
@@ -386,7 +386,12 @@ struct DialOutcome { int fd{-1}; std::string error; };
     body += ",\"stream\":true";
     body += ",\"temperature\":" + std::to_string(profile.temperature);
     body += ",\"max_tokens\":" + std::to_string(profile.max_tokens);
-    body += ",\"messages\":" + std::string{messages_json} + "}";
+    body += ",\"messages\":" + std::string{messages_json};
+    if (!tools_json.empty()) {
+        body += ",\"tools\":" + std::string{tools_json};
+        body += ",\"tool_choice\":\"auto\"";
+    }
+    body += '}';
     req += "Content-Type: application/json\r\n";
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
     req += body;
@@ -468,6 +473,14 @@ auto chat_messages_json(const std::vector<ChatMessage>& msgs) -> std::string
         out += escape_json_string(m.role);
         out += ",\"content\":";
         out += escape_json_string(m.content);
+        if (!m.tool_call_id.empty()) {
+            out += ",\"tool_call_id\":";
+            out += escape_json_string(m.tool_call_id);
+        }
+        if (!m.tool_calls_json.empty()) {
+            out += ",\"tool_calls\":";
+            out += m.tool_calls_json;
+        }
         out += '}';
     }
     out += ']';
@@ -475,7 +488,7 @@ auto chat_messages_json(const std::vector<ChatMessage>& msgs) -> std::string
 }
 
 auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_view messages_json,
-                                   OnToken on_token) -> LlmResult
+                                   OnToken on_token, std::string_view tools_json) -> LlmResult
 {
     LlmResult result;
     if (profile.base_url.empty()) {
@@ -573,7 +586,7 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
     const char* key = profile.api_key_env.empty() ? nullptr : std::getenv(profile.api_key_env.c_str());
     const std::string api_key = key ? std::string{key} : std::string{};
 
-    if (!send_all(sock.get(), tls.get(), build_request(target, profile, messages_json, api_key, proxy_opt.has_value()), budget)) {
+    if (!send_all(sock.get(), tls.get(), build_request(target, profile, messages_json, api_key, proxy_opt.has_value(), tools_json), budget)) {
         result.error_text = "request send timed out";
         if (on_token) on_token({}, true);
         return result;
@@ -643,7 +656,7 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
 }
 
 auto LlmClient::post_stream(const ProviderProfile& profile, std::string_view messages_json,
-                            OnToken on_token) -> LlmResult
+                            OnToken on_token, std::string_view tools_json) -> LlmResult
 {
     // 429 backoff retry (Wave 4.3): up to 3 attempts with exponential backoff
     // (500 ms base, ×2 per attempt, capped at 8 s). The rate-slot gate runs
@@ -658,7 +671,7 @@ auto LlmClient::post_stream(const ProviderProfile& profile, std::string_view mes
                 std::clamp<std::int64_t>(500LL << (attempt - 1), 500, 8000);
             std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
         }
-        result = post_stream_attempt(profile, messages_json, on_token);
+        result = post_stream_attempt(profile, messages_json, on_token, tools_json);
         if (result.http_status != 429) break;
     }
     return result;

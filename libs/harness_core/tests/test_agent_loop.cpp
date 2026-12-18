@@ -115,6 +115,112 @@ static void send_all(int fd, std::string_view data) noexcept
 // scripted multi-turn conversation without any real model. The shared struct
 // lives in a shared_ptr so the middleware closure keeps it alive.
 
+// Raw per-connection TCP mock: captures each request body verbatim into
+// `captured` (OpenAI tools / tool_choice / tool_call_id assertions over the
+// wire) and replies bodies[N] as SSE per connection. The worker accepts
+// exactly bodies.size() connections and then exits; the returned thread is
+// joined by the test (ASan-clean: no detached threads, no fd leaks).
+
+struct RawScripted {
+    std::uint16_t port{0};
+    std::thread worker;
+};
+
+[[nodiscard]] static auto make_raw_scripted_server(const std::vector<std::string>& bodies,
+                                                   std::vector<std::string>& captured) -> RawScripted
+{
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) throw std::runtime_error("raw scripted mock: socket() failed");
+    const int on = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    if (::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(listen_fd);
+        throw std::runtime_error("raw scripted mock: bind() failed");
+    }
+    socklen_t addr_len = sizeof(addr);
+    ::getsockname(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), &addr_len);
+    const std::uint16_t port = ::ntohs(addr.sin_port);
+    if (::listen(listen_fd, 8) < 0) {
+        ::close(listen_fd);
+        throw std::runtime_error("raw scripted mock: listen() failed");
+    }
+
+    captured.resize(bodies.size());
+    RawScripted rs;
+    rs.port = port;
+    rs.worker = std::thread{[listen_fd, &bodies, &captured] {
+        struct ListenGuard { int fd; ~ListenGuard() noexcept { ::close(fd); } } lg{listen_fd};
+        struct timeval tv {};
+        tv.tv_sec = 2; tv.tv_usec = 0;
+        std::size_t remaining = bodies.size();
+        while (remaining > 0) {
+            struct sockaddr_in c {};
+            socklen_t clen = sizeof(c);
+            const int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&c), &clen, SOCK_CLOEXEC);
+            if (cfd < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                break;
+            }
+            const int idx = static_cast<int>(bodies.size() - remaining);
+            --remaining;
+            std::thread{[cfd, idx, &bodies, &captured] {
+                struct ConnGuard { int fd; ~ConnGuard() noexcept { ::close(fd); } } cg{cfd};
+                char buf[4096];
+                std::string req;
+                struct timeval rtv {};
+                rtv.tv_sec = 2; rtv.tv_usec = 0;
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+                for (;;) {
+                    const int n = ::recv(cfd, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<std::size_t>(n));
+                    if (req.find("\r\n\r\n") != std::string::npos) break;
+                }
+                const auto head_end = req.find("\r\n\r\n");
+                if (head_end != std::string::npos) {
+                    std::string_view headers{req};
+                    headers = headers.substr(0, head_end);
+                    std::size_t cl = 0;
+                    for (std::size_t i = 0; i + 14 <= headers.size(); ) {
+                        const auto nl = headers.find("\r\n", i);
+                        const auto line = headers.substr(i, nl - i);
+                        if (line.starts_with("Content-Length:") || line.starts_with("content-length:")) {
+                            auto digits = line.substr(15);
+                            while (!digits.empty() && (digits.front() == ' ' || digits.front() == '\t')) digits.remove_prefix(1);
+                            std::from_chars(digits.data(), digits.data() + digits.size(), cl);
+                            break;
+                        }
+                        if (nl == std::string_view::npos) break;
+                        i = nl + 2;
+                    }
+                    const std::size_t body_start = head_end + 4;
+                    while (req.size() - body_start < cl) {
+                        const int n = ::recv(cfd, buf, sizeof(buf), 0);
+                        if (n <= 0) break;
+                        req.append(buf, static_cast<std::size_t>(n));
+                    }
+                    if (idx < static_cast<int>(captured.size()) && body_start + cl <= req.size())
+                        captured[idx] = req.substr(body_start, cl);
+                }
+                const std::string& sse = bodies[std::min(static_cast<std::size_t>(idx), bodies.size() - 1)];
+                std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                   "Connection: close\r\nContent-Length: " + std::to_string(sse.size()) + "\r\n\r\n";
+                const std::string resp = head + sse;
+                for (int sent = 0; sent < static_cast<int>(resp.size()); ) {
+                    const int r = ::send(cfd, resp.data() + sent, static_cast<int>(resp.size()) - sent, MSG_NOSIGNAL);
+                    if (r <= 0) break;
+                    sent += r;
+                }
+            }}.detach();
+        }
+    }};
+    return rs;
+}
+
 struct ScriptedMock {
     std::vector<std::string> bodies;
     std::atomic<int> calls{0};
@@ -424,5 +530,56 @@ TEST(AgentLoop, MalformedJsonReturnsDiagnosticsWithoutCallingTool)
     EXPECT_FALSE(fs::exists(tmp / "malformed.txt")) << "the malformed write_file call must never execute";
 
     mock.server->stop(); mock.server->join();
+    fs::remove_all(tmp, ec);
+}
+// --- 5. OpenAI tools array + tool_choice:auto + tool_call_id on the wire -----
+
+TEST(AgentLoop, PostStreamSendsToolsArrayToolChoiceAndToolCallId)
+{
+    const fs::path tmp = fs::temp_directory_path() / ("taipan_agent_tools_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // Turn 1: worker emits a tool_call (id fixed to "call_1" by the SSE
+    // builder); turn 2: worker answers the tool result with plain content.
+    auto script = std::make_shared<ScriptedMock>();
+    script->bodies = {
+        worker_tool_call("echo_tool", "{}"),
+        worker_content("wave done"),
+    };
+    std::vector<std::string> captured(script->bodies.size());
+    auto rs = make_raw_scripted_server(script->bodies, captured);
+    ASSERT_NE(rs.port, 0);
+
+    auto [ctx, reg] = mount_harness(tmp, [](ToolExecutorRegistry& r) {
+        r.add_tool("echo_tool", [](std::string_view /*args_json*/) -> std::expected<std::string, std::string> {
+            return std::string{"echo: ok"};
+        }, R"({"type":"object"})", "echoes its input back");
+    });
+    HarnessConfig profiles;
+    profiles.worker = worker_profile(rs.port);
+
+    AgentLoop loop{*ctx, *reg, AgentLoop::Config{profiles, tmp.string(), 8}};
+    auto result = loop.run("call echo_tool once then report", "unused-checkpoint");
+    ctx->dispose();
+    if (rs.worker.joinable()) rs.worker.join();
+
+    ASSERT_TRUE(result) << result.error();
+    EXPECT_NE(result->find("wave done"), std::string::npos);
+    ASSERT_GE(captured.size(), 2u) << "expected two POST bodies (turn 1 + turn 2)";
+
+    // Both POSTs must carry the OpenAI Function Calling envelope.
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_NE(captured[i].find("\"tools\":["), std::string::npos) << "turn " << i << " body: " << captured[i];
+        EXPECT_NE(captured[i].find("\"tool_choice\":\"auto\""), std::string::npos) << "turn " << i << " body: " << captured[i];
+        EXPECT_NE(captured[i].find("\"name\":\"echo_tool\""), std::string::npos) << "turn " << i << " body: " << captured[i];
+        EXPECT_NE(captured[i].find("\"description\":\"echoes its input back\""), std::string::npos)
+            << "turn " << i << " body: " << captured[i];
+    }
+    // Turn 2's messages array must carry the tool result with tool_call_id.
+    EXPECT_NE(captured[1].find("\"role\":\"tool\""), std::string::npos) << captured[1];
+    EXPECT_NE(captured[1].find("\"tool_call_id\":\"call_1\""), std::string::npos) << captured[1];
+
     fs::remove_all(tmp, ec);
 }

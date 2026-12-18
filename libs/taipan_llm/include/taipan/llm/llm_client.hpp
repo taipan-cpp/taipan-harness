@@ -37,8 +37,10 @@ namespace taipan::llm {
 // One user message in the request body (the Wave 4.1 client sends a single
 // user message; Wave 4.2 composes multi-turn history on top of this shape).
 struct ChatMessage {
-    std::string role;      // "user" | "assistant" | "system"
+    std::string role;      // "user" | "assistant" | "system" | "tool"
     std::string content;
+    std::string tool_call_id;    // "tool_call_id" for role == "tool" (OpenAI Chat Completions)
+    std::string tool_calls_json; // assistant: raw "tool_calls" JSON array (OpenAI schema)
 };
 
 // Outcome of one streaming request. `assistant` holds the accumulated SSE
@@ -73,13 +75,17 @@ class LlmClient {
     // `messages` is sent as the `messages` array verbatim after the
     // provider's model/temperature/max_tokens fields; the caller owns the
     // message JSON (Wave 4.2 builds it from ChatMessage structs).
+    // `tools_json` (optional, OpenAI Function Calling) is sent verbatim as
+    // the `tools` array plus `"tool_choice":"auto"` in the request body.
     [[nodiscard]] auto post_stream(const ProviderProfile& profile,
                                    std::string_view messages_json,
-                                   OnToken on_token = {}) -> LlmResult;
+                                   OnToken on_token = {},
+                                   std::string_view tools_json = {}) -> LlmResult;
 
   private:
     [[nodiscard]] auto post_stream_attempt(const ProviderProfile& profile, std::string_view messages_json,
-                                           OnToken on_token) -> LlmResult;
+                                           OnToken on_token,
+                                           std::string_view tools_json = {}) -> LlmResult;
     std::string user_agent_;
 };
 

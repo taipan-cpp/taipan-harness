@@ -84,20 +84,24 @@ class ToolExecutorRegistry {
 
     struct ToolInfo {
         std::string name;
+        std::string description;   // OpenAI "function.description" (may be empty)
         std::string input_schema;   // JSON text (may be empty)
     };
 
-    void add_tool(std::string name, executor_t executor, std::string input_schema = {})
+    void add_tool(std::string name, executor_t executor, std::string input_schema = {},
+                  std::string description = {})
     {
         if (name.empty()) return;
         for (auto& e : entries_) {
             if (e.name == name) {
                 e.executor = std::move(executor);
                 e.input_schema = std::move(input_schema);
+                e.description = std::move(description);
                 return;
             }
         }
-        entries_.push_back(Entry{std::move(name), std::move(executor), std::move(input_schema)});
+        entries_.push_back(
+            Entry{std::move(name), std::move(executor), std::move(input_schema), std::move(description)});
     }
 
     [[nodiscard]] auto call(std::string_view name, std::string_view arguments_json) const
@@ -120,7 +124,7 @@ class ToolExecutorRegistry {
     {
         std::vector<ToolInfo> out;
         out.reserve(entries_.size());
-        for (const auto& e : entries_) out.push_back(ToolInfo{e.name, e.input_schema});
+        for (const auto& e : entries_) out.push_back(ToolInfo{.name = e.name, .description = e.description, .input_schema = e.input_schema});
         return out;
     }
 
@@ -131,6 +135,7 @@ class ToolExecutorRegistry {
         std::string name;
         executor_t executor;
         std::string input_schema;
+        std::string description;
     };
     std::vector<Entry> entries_;
 

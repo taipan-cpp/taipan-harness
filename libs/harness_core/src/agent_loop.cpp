@@ -96,6 +96,29 @@ auto AgentLoop::tools_text() const -> std::string
     return out;
 }
 
+auto AgentLoop::tools_json() const -> std::string
+{
+    // OpenAI Function Calling schema: one "function" entry per registered
+    // tool, sent verbatim as the `tools` array (plus `tool_choice:"auto"`
+    // inside post_stream). Empty input_schema serializes as `{}` (same rule
+    // as tools_text); the description field is optional.
+    std::string out;
+    out += '[';
+    bool first = true;
+    for (const auto& tool : tools_.tools()) {
+        if (!first) out += ','; first = false;
+        out += "{\"type\":\"function\",\"function\":{\"name\":";
+        out += taipan::llm::escape_json_string(tool.name);
+        out += ",\"description\":";
+        out += taipan::llm::escape_json_string(tool.description);
+        out += ",\"parameters\":";
+        out += tool.input_schema.empty() ? "{}" : tool.input_schema;
+        out += "}}";
+    }
+    out += ']';
+    return out;
+}
+
 auto AgentLoop::messages_json() const -> std::string
 {
     return taipan::llm::chat_messages_json(history_);
@@ -105,7 +128,9 @@ auto AgentLoop::post_worker(std::string_view messages_json) -> taipan::llm::LlmR
 {
     // One timeout budget per request (INTENTS.md §2.2). on_token is empty:
     // Wave 4.2c consumes the accumulated assistant message, not the tokens.
-    return client_.post_stream(cfg_.profiles.worker, messages_json, {});
+    // The registered tools ride the same request as the OpenAI `tools`
+    // array + `"tool_choice":"auto"` (Wave 4.4 Function Calling).
+    return client_.post_stream(cfg_.profiles.worker, messages_json, {}, tools_json());
 }
 
 auto AgentLoop::post_architect(std::string_view user_text) -> std::expected<std::string, std::string>
@@ -226,10 +251,10 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
             auto r = tools_.call(tc.name, tc.arguments_json);
             if (!r) {
                 record_step(r.error());
-                history_.push_back(taipan::llm::ChatMessage{"tool", "error: " + r.error()});
+                history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = "error: " + r.error(), .tool_call_id = tc.id});
             } else {
                 record_step("");
-                history_.push_back(taipan::llm::ChatMessage{"tool", r.value()});
+                history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = r.value(), .tool_call_id = tc.id});
             }
             // An alert may have fired during record_step (synchronous bus):
             // escalate once, or rollback + abort the wave.
