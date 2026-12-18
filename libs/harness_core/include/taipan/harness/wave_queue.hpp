@@ -18,7 +18,9 @@
 #define TAIPAN_HARNESS_WAVE_QUEUE_HPP
 
 #include "taipan/harness/builtin_tools.hpp"
+#include "taipan/harness/watchdog_plugin.hpp"
 
+#include <functional>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -36,7 +38,14 @@ struct Wave {
 
 class WaveQueue {
   public:
-    WaveQueue(std::string repo_dir, std::vector<Wave> waves);
+    /// `on_step` (resp. `on_watchdog_alert`) receives the per-step progress
+    /// (resp. watchdog alert) events emitted on the WAVE's internal Context
+    /// bus — the CLI subscribes here because WaveQueue owns the fresh per-wave
+    /// Context, so an outer subscription on the caller's Context never sees
+    /// them. Both default to a no-op sink; the CLI wires stdout printing.
+    WaveQueue(std::string repo_dir, std::vector<Wave> waves,
+              std::function<void(const StepCompletedEvent&)> on_step = {},
+              std::function<void(const WatchdogAlertEvent&)> on_watchdog_alert = {});
 
     /// Runs the waves in order. `tools` is a borrowed registry the caller owns
     /// (typically BuiltinToolsPlugin + test tools mounted with workspace_root
@@ -52,6 +61,8 @@ class WaveQueue {
   private:
     std::string repo_dir_;
     std::vector<Wave> waves_;
+    std::function<void(const StepCompletedEvent&)> on_step_;
+    std::function<void(const WatchdogAlertEvent&)> on_watchdog_alert_;
 };
 
 } // namespace taipan::harness

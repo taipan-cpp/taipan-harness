@@ -35,6 +35,28 @@
 
 namespace taipan::harness {
 
+// --- duplicate-call detector (Wave 4.4 guard) -----------------------------------
+// Pure counter shared by AgentLoop::run() and the unit tests: `prev_count` is
+// the consecutive-repeat counter from the previous call (0 for a fresh loop),
+// `prev_name`/`prev_args` the previous tool call. An EXACT repeat (same name
+// AND same arguments_json) bumps the counter; anything else resets it to 1.
+// The returned `note` flag is true exactly on the 2nd and 3rd consecutive
+// identical repeats — AgentLoop attaches the "do not repeat" note to the tool
+// result JSON on those turns only; a 4th identical repeat is left to the
+// watchdog (its threshold 3 fires on identical *error* states, this guard is
+// the model-facing nudge before that).
+namespace detail {
+
+[[nodiscard]] inline auto count_consecutive_duplicate(std::string_view prev_name, std::string_view prev_args,
+                                                      int prev_count, std::string_view name, std::string_view args)
+    -> std::pair<int, bool>
+{
+    int count = (name == prev_name && args == prev_args) ? prev_count + 1 : 1;
+    return {count, count >= 2 && count <= 3};
+}
+
+} // namespace detail
+
 class AgentLoop {
   public:
     /// `profiles.worker` drives the loop; `profiles.architect` (optional) is
@@ -73,6 +95,7 @@ class AgentLoop {
     [[nodiscard]] auto git_diff() const -> std::string;
     [[nodiscard]] auto handle_alerts() -> std::expected<void, std::string>;
     void record_step(std::string_view tool_name, std::string_view error_text);
+    [[nodiscard]] auto tool_result_json(std::string_view result_json, bool ok) const -> std::string;
 
     Context& ctx_;
     ToolExecutorRegistry& tools_;
@@ -82,6 +105,9 @@ class AgentLoop {
     int alert_count_{0};
     WatchdogAlertEvent last_alert_{};
     bool escalated_once_{false};
+    std::string prev_tool_name_;
+    std::string prev_tool_args_;
+    int prev_repeat_count_{0};
     std::string checkpoint_hash_;
     std::string wave_goal_;
 };

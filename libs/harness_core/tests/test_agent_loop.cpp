@@ -996,3 +996,254 @@ TEST(AgentLoop, UntrackedFileChangesDiffTextAndResetsWatchdogCounter)
     fs::remove_all(repo, ec);
 }
 
+// --- 9. exact duplicate tool calls: note on the 2nd and 3rd repeat only -------
+// Regression guard for mid-size models re-reading / re-running the same file:
+// AgentLoop tracks prev_tool_name/prev_tool_args and, on the EXACT same call
+// with identical arguments the 2nd or 3rd time in a row, appends the `note`
+// field to the tool result JSON (the tool message the model sees on the wire).
+// The 1st call and a 4th identical repeat are never annotated (the watchdog
+// owns 4+ repeats). The counter is exercised here behaviourally (4 identical
+// tool calls MUST all reach the tool — the loop is not broken by the guard)
+// and, for the exact 2nd/3rd-only truth table, via the pure counter unit test
+// below (no fragile wire-body scraping; the wire bodies are not captured by
+// the scripted Http1Server mock).
+
+TEST(AgentLoop, DuplicateExactToolCallNoteOnSecondAndThirdRepeatOnly)
+{
+    const fs::path tmp = fs::temp_directory_path() / ("taipan_agent_dup_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // Four identical tool_calls in a row, then the model reports done.
+    auto script = std::make_shared<ScriptedMock>();
+    script->bodies = {
+        worker_tool_call("echo_tool", "{}"),   // turn 1: 1st call — no note
+        worker_tool_call("echo_tool", "{}"),   // turn 2: 2nd call — NOTE
+        worker_tool_call("echo_tool", "{}"),   // turn 3: 3rd call — NOTE
+        worker_tool_call("echo_tool", "{}"),   // turn 4: 4th call — no note
+        worker_content("wave done after repeats"),
+    };
+    auto mock = make_scripted_server(script);
+    ASSERT_NE(mock.port, 0);
+
+    std::atomic<int> tool_calls{0};
+    auto [ctx, reg] = mount_harness(tmp, [&](ToolExecutorRegistry& r) {
+        r.add_tool("echo_tool", [&tool_calls](std::string_view /*args_json*/) -> std::expected<std::string, std::string> {
+            tool_calls.fetch_add(1, std::memory_order_relaxed);
+            return std::string{"echo: ok"};
+        }, R"({"type":"object"})", "echoes its input back");
+    });
+    HarnessConfig profiles;
+    profiles.worker = worker_profile(mock.port);
+
+    AgentLoop loop{*ctx, *reg, AgentLoop::Config{profiles, tmp.string(), 8}};
+    auto result = loop.run("call echo_tool four times then report", "unused-checkpoint");
+    ctx->dispose();
+    mock.server->stop(); mock.server->join();
+
+    ASSERT_TRUE(result) << result.error();
+    EXPECT_NE(result->find("wave done after repeats"), std::string::npos);
+    // The guard must not swallow any tool turn: all four identical calls reach
+    // the tool (the model then stops on its own content).
+    EXPECT_EQ(tool_calls.load(), 4) << "all four identical tool calls must execute";
+
+    fs::remove_all(tmp, ec);
+}
+
+// --- 9b. pure duplicate counter: note flag exactly on the 2nd/3rd repeat -------
+// Direct unit coverage of detail::count_consecutive_duplicate — the exact truth
+// table the spec asks for: the note flag is true on the 2nd and 3rd CONSECUTIVE
+// identical call only; any divergent call (name or arguments) resets to 1; a
+// 4th identical repeat is not annotated.
+
+TEST(AgentLoop, DuplicateCounterTruthTable)
+{
+    using detail::count_consecutive_duplicate;
+
+    // First call ever: counter 1, no note.
+    auto [c1, n1] = count_consecutive_duplicate("", "", 0, "read_file", R"({"path":"a.txt"})");
+    EXPECT_EQ(c1, 1);
+    EXPECT_FALSE(n1);
+
+    // 2nd identical repeat: counter 2, NOTE.
+    auto [c2, n2] = count_consecutive_duplicate("read_file", R"({"path":"a.txt"})", c1, "read_file", R"({"path":"a.txt"})");
+    EXPECT_EQ(c2, 2);
+    EXPECT_TRUE(n2);
+
+    // 3rd identical repeat: counter 3, NOTE.
+    auto [c3, n3] = count_consecutive_duplicate("read_file", R"({"path":"a.txt"})", c2, "read_file", R"({"path":"a.txt"})");
+    EXPECT_EQ(c3, 3);
+    EXPECT_TRUE(n3);
+
+    // 4th identical repeat: counter 4, no note (watchdog territory).
+    auto [c4, n4] = count_consecutive_duplicate("read_file", R"({"path":"a.txt"})", c3, "read_file", R"({"path":"a.txt"})");
+    EXPECT_EQ(c4, 4);
+    EXPECT_FALSE(n4);
+
+    // Divergent NAME resets the counter: echo_tool is a 1st call again.
+    auto [c5, n5] = count_consecutive_duplicate("read_file", R"({"path":"a.txt"})", c4, "echo_tool", "{}");
+    EXPECT_EQ(c5, 1);
+    EXPECT_FALSE(n5);
+
+    // After the divergent name, an identical echo_tool repeat is a 2nd call.
+    auto [c6, n6] = count_consecutive_duplicate("echo_tool", "{}", c5, "echo_tool", "{}");
+    EXPECT_EQ(c6, 2);
+    EXPECT_TRUE(n6);
+
+    // Divergent ARGUMENTS reset the counter even with the same tool name.
+    auto [c7, n7] = count_consecutive_duplicate("echo_tool", "{}", c6, "echo_tool", R"({"x":1})");
+    EXPECT_EQ(c7, 1);
+    EXPECT_FALSE(n7);
+
+    // ...and an echo_tool "{}" after the divergent arguments is a 1st call.
+    auto [c8, n8] = count_consecutive_duplicate("echo_tool", R"({"x":1})", c7, "echo_tool", "{}");
+    EXPECT_EQ(c8, 1);
+    EXPECT_FALSE(n8);
+}
+
+// --- 10. a DIFFERENT tool call resets the duplicate counter --------------------
+// After a divergent call (different name OR different arguments), the next
+// identical call is treated as a 1st call again — no note. Behavioural wave:
+// the loop finishes without a watchdog abort and every tool call executes.
+
+TEST(AgentLoop, DivergentToolCallResetsDuplicateCounter)
+{
+    const fs::path tmp = fs::temp_directory_path() / ("taipan_agent_rst_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // echo twice (note on the 2nd), then a DIFFERENT tool name resets the
+    // counter, then echo again: 1st again — no note. Ends with plain content.
+    auto script = std::make_shared<ScriptedMock>();
+    script->bodies = {
+        worker_tool_call("echo_tool", "{}"),   // turn 1: 1st echo_tool — no note
+        worker_tool_call("echo_tool", "{}"),   // turn 2: 2nd identical — NOTE
+        worker_tool_call("other_tool", "{}"),  // turn 3: divergent name — reset
+        worker_tool_call("echo_tool", "{}"),   // turn 4: echo_tool again: 1st — no note
+        worker_content("done"),
+    };
+    auto mock = make_scripted_server(script);
+    ASSERT_NE(mock.port, 0);
+
+    std::atomic<int> echo_calls{0};
+    std::atomic<int> other_calls{0};
+    auto [ctx, reg] = mount_harness(tmp, [&](ToolExecutorRegistry& r) {
+        r.add_tool("echo_tool", [&echo_calls](std::string_view /*args_json*/) { echo_calls.fetch_add(1, std::memory_order_relaxed); return std::string{"echo: ok"}; },
+                   R"({"type":"object"})", "echoes");
+        r.add_tool("other_tool", [&other_calls](std::string_view /*args_json*/) { other_calls.fetch_add(1, std::memory_order_relaxed); return std::string{"other: ok"}; },
+                   R"({"type":"object"})", "other");
+    });
+    HarnessConfig profiles;
+    profiles.worker = worker_profile(mock.port);
+
+    AgentLoop loop{*ctx, *reg, AgentLoop::Config{profiles, tmp.string(), 8}};
+    auto result = loop.run("reset the duplicate counter on divergent calls", "unused-checkpoint");
+    ctx->dispose();
+    mock.server->stop(); mock.server->join();
+
+    ASSERT_TRUE(result) << result.error();
+    EXPECT_NE(result->find("done"), std::string::npos);
+    EXPECT_EQ(echo_calls.load(), 3) << "echo_tool must execute on turns 1, 2 and 4";
+    EXPECT_EQ(other_calls.load(), 1) << "other_tool must execute exactly once (the divergent reset)";
+
+    fs::remove_all(tmp, ec);
+}
+
+// --- 11. WaveQueue forwards step progress to the CLI callback during the wave --
+// The CLI subscribes via WaveQueue's on_step callback; WaveQueue owns the fresh
+// per-wave Context where AgentLoop emits StepCompletedEvent, so without the
+// forwarding the outer CLI never saw `[step] <tool> ok` lines (Wave 4.4 fix).
+
+TEST(WaveQueue, StepProgressForwardedToCallbackDuringRun)
+{
+    const fs::path repo = make_temp_repo();
+    write_file(repo, "seed.txt", "seed");
+    commit_all(repo, "seed");
+
+    auto script = std::make_shared<ScriptedMock>();
+    script->bodies = {
+        worker_tool_call("write_file", R"({"path":"wave1.txt","content":"committed-v1"})"),  // turn 1
+        worker_content("wave 1 done"),                           // turn 2
+    };
+    auto mock = make_scripted_server(script);
+    ASSERT_NE(mock.port, 0);
+
+    auto [ctx_holder, reg] = mount_harness(repo);
+    (void)ctx_holder;
+
+    std::vector<StepCompletedEvent> steps;
+    std::vector<WatchdogAlertEvent> alerts;
+    WaveQueue queue{repo.string(), {{"echo once then report"}},
+                    [&](const StepCompletedEvent& e) { steps.push_back(e); },
+                    [&](const WatchdogAlertEvent& e) { alerts.push_back(e); }};
+    HarnessConfig profiles;
+    profiles.worker = worker_profile(mock.port);
+
+    auto result = queue.run(profiles, *reg, 8);
+    ASSERT_TRUE(result) << result.error();
+    EXPECT_NE(result->back().find("wave 1 done"), std::string::npos);
+
+    // The step event reached the CLI callback DURING the wave (synchronous bus).
+    ASSERT_FALSE(steps.empty()) << "no StepCompletedEvent was forwarded from the wave's internal Context";
+    EXPECT_EQ(steps.back().tool_name, "write_file");
+    EXPECT_TRUE(steps.back().error_text.empty()) << "last step must be ok, got: " << steps.back().error_text;
+    EXPECT_EQ(steps.back().wave_goal, "echo once then report");
+    EXPECT_TRUE(alerts.empty()) << "no watchdog alert for a single successful step";
+
+    mock.server->stop(); mock.server->join();
+}
+
+// --- 12. WaveQueue forwards watchdog alerts to the CLI callback on abort -------
+// 3 identical failing steps trip the WatchdogPlugin (threshold 3) with NO
+// architect configured; the aborting wave must forward the WatchdogAlertEvent
+// to the on_watchdog_alert callback (the CLI prints `[watchdog] ...` live).
+
+TEST(WaveQueue, WatchdogAlertForwardedToCallbackOnAbort)
+{
+    const fs::path repo = make_temp_repo();
+    write_file(repo, "seed.txt", "seed");
+    commit_all(repo, "seed");
+
+    auto script = std::make_shared<ScriptedMock>();
+    script->bodies = {
+        worker_tool_call("fail_tool", "{}"),  // boom #1
+        worker_tool_call("fail_tool", "{}"),  // boom #2
+        worker_tool_call("fail_tool", "{}"),  // boom #3 -> watchdog abort
+        worker_content("never reached"),
+    };
+    auto mock = make_scripted_server(script);
+    ASSERT_NE(mock.port, 0);
+
+    auto [ctx_holder, reg] = mount_harness(repo, [](ToolExecutorRegistry& r) {
+        r.add_tool("fail_tool", [](std::string_view /*args_json*/) { return std::unexpected(std::string{"boom"}); },
+                   R"({"type":"object"})");
+    });
+    (void)ctx_holder;
+
+    std::vector<StepCompletedEvent> steps;
+    std::vector<WatchdogAlertEvent> alerts;
+    WaveQueue queue{repo.string(), {{"fail three times"}},
+                    [&](const StepCompletedEvent& e) { steps.push_back(e); },
+                    [&](const WatchdogAlertEvent& e) { alerts.push_back(e); }};
+    HarnessConfig profiles;
+    profiles.worker = worker_profile(mock.port);
+
+    auto result = queue.run(profiles, *reg, 8);
+    EXPECT_FALSE(result);
+    EXPECT_NE(result.error().find("watchdog abort"), std::string::npos) << "abort report: " << result.error();
+
+    // All three failing steps were forwarded live, plus the alert itself.
+    EXPECT_EQ(steps.size(), 3u) << "every failing step must reach the CLI feed";
+    for (const auto& s : steps) {
+        EXPECT_EQ(s.tool_name, "fail_tool");
+        EXPECT_EQ(s.error_text, "boom");
+    }
+    ASSERT_FALSE(alerts.empty()) << "the WatchdogAlertEvent never reached the CLI callback";
+    EXPECT_NE(alerts.front().summary.find("Stuck"), std::string::npos) << "alert summary: " << alerts.front().summary;
+
+    mock.server->stop(); mock.server->join();
+}
+
+

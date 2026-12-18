@@ -21,6 +21,8 @@
 #include "taipan/harness/git_utils.hpp"
 #include "taipan/harness/watchdog_plugin.hpp"
 
+#include "taipan/llm/provider_config.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -162,6 +164,23 @@ void AgentLoop::record_step(std::string_view tool_name, std::string_view error_t
     ctx_.bus().emit(StepCompletedEvent{std::string{error_text}, git_diff(), std::string{tool_name}, wave_goal_});
 }
 
+auto AgentLoop::tool_result_json(std::string_view result_json, bool ok) const -> std::string
+{
+    // GigaChat / Cloud.ru 422 compliance: the "tool" message content is always
+    // a valid JSON object string (never a bare string / null). The optional
+    // `note` field (duplicate-call warning) is appended by run() as an extra
+    // object member — the content stays one complete JSON object.
+    const char* const key = ok ? "result" : "error";
+    std::string out;
+    out.reserve(32 + result_json.size());
+    out += "{\"";
+    out += key;
+    out += "\":";
+    out += result_json;
+    out += '}';
+    return out;
+}
+
 auto AgentLoop::handle_alerts() -> std::expected<void, std::string>
 {
     while (alert_count_ > 0) {
@@ -282,6 +301,18 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
             // (a bare `"tool_call_id":""` is a 422 on strict OpenAI / GigaChat
             // converters); Fail-Fast already flagged it — skip the tool turn.
             if (tc.id.empty()) continue;
+            // Loop prevention (Wave 4.4 guard): the pure shared counter decides
+            // whether this exact call (same name + same arguments_json) is the
+            // 2nd or 3rd consecutive repeat — the tool result JSON then carries
+            // the "do not repeat" note. Any divergent call resets the counter;
+            // a 4th identical repeat leaves the case to the watchdog.
+            const auto [repeat_count, duplicate_note] =
+                detail::count_consecutive_duplicate(prev_tool_name_, prev_tool_args_, prev_repeat_count_, tc.name,
+                                                    tc.arguments_json);
+            prev_tool_name_ = tc.name;
+            prev_tool_args_ = tc.arguments_json;
+            prev_repeat_count_ = repeat_count;
+
             auto r = tools_.call(tc.name, tc.arguments_json);
             // GigaChat / Cloud.ru 422 compliance: the "tool" message content
             // must be a valid JSON object string ({"result":...} / {"error":...}),
@@ -291,10 +322,26 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
             std::string tool_content;
             if (!r) {
                 record_step(tc.name, r.error());
-                tool_content = "{\"error\":" + taipan::llm::escape_json_string(r.error()) + "}";
+                tool_content = tool_result_json(taipan::llm::escape_json_string(r.error()), /*ok=*/false);
+                if (duplicate_note) {
+                    tool_content.resize(tool_content.size() - 1);
+                    tool_content += ",\"note\":";
+                    tool_content += taipan::llm::escape_json_string(
+                        "This exact tool call with identical arguments was already executed. Do not repeat it; "
+                        "proceed to the next step or provide the final wave summary.");
+                    tool_content += '}';
+                }
             } else {
                 record_step(tc.name, "");
-                tool_content = "{\"result\":" + taipan::llm::escape_json_string(r.value()) + "}";
+                tool_content = tool_result_json(taipan::llm::escape_json_string(r.value()), /*ok=*/true);
+                if (duplicate_note) {
+                    tool_content.resize(tool_content.size() - 1);
+                    tool_content += ",\"note\":";
+                    tool_content += taipan::llm::escape_json_string(
+                        "This exact tool call with identical arguments was already executed. Do not repeat it; "
+                        "proceed to the next step or provide the final wave summary.");
+                    tool_content += '}';
+                }
             }
             // Both correlation fields ride on the tool role: "tool_call_id"
             // (OpenAI chat completions) and "name" (GigaChat / Cloud.ru

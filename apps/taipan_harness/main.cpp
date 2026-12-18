@@ -72,26 +72,31 @@ void mount_harness(Context& ctx, const std::filesystem::path& repo_dir,
 {
     ctx.install(std::make_unique<WatchdogPlugin>(repo_dir.string()));
     ctx.install(std::make_unique<McpClientPlugin>(cfg, config_path));
-
-    // Live progress feed on the context bus (compact TUI vocabulary, AGENTS.md §3:
-    // no per-token chatter — one line per step / alert at most). The tool name
-    // rides StepCompletedEvent, so the CLI shows which tool ran and whether it
-    // succeeded before the final [commit] / [rollback] line.
-    ctx.subscribe<StepCompletedEvent>([&](const StepCompletedEvent& e) {
-        if (e.error_text.empty()) std::cout << "[step] " << e.tool_name << " ok\n";
-        else std::cout << "[step] " << e.tool_name << " error: " << e.error_text.substr(0, 220) << '\n';
-        std::fflush(stdout);   // AGENTS.md §3: each progress line lands in the terminal immediately
-    });
-    ctx.subscribe<WatchdogAlertEvent>([&](const WatchdogAlertEvent& e) {
-        std::cout << "[watchdog] " << e.summary.substr(0, 220) << '\n';
-        std::fflush(stdout);
-    });
+    // The per-step / per-alert live feed is wired in run_one_wave via the
+    // WaveQueue on_step / on_watchdog_alert callbacks: WaveQueue owns the fresh
+    // per-wave Context where AgentLoop emits StepCompletedEvent, so a
+    // subscription on this outer Context never saw them (Wave 4.4 fix).
 }
 
 [[nodiscard]] auto run_one_wave(Context& ctx, ToolExecutorRegistry& reg, AppConfig& cfg,
                                 const std::filesystem::path& repo_dir, std::string_view goal) -> bool
 {
-    WaveQueue queue{repo_dir.string(), {Wave{std::string{goal}}}};
+    // Live progress feed (compact TUI vocabulary, AGENTS.md §3: no per-token
+    // chatter — one line per step / alert at most). The tool name rides
+    // StepCompletedEvent, so the CLI shows which tool ran and whether it
+    // succeeded before the final [commit] / [rollback] line. The callbacks
+    // receive the events forwarded from the wave's internal Context bus —
+    // without this forwarding the outer CLI never saw step progress.
+    WaveQueue queue{repo_dir.string(), {Wave{std::string{goal}}},
+                    [&](const StepCompletedEvent& e) {
+                        if (e.error_text.empty()) std::cout << "[step] " << e.tool_name << " ok\n";
+                        else std::cout << "[step] " << e.tool_name << " error: " << e.error_text.substr(0, 220) << '\n';
+                        std::fflush(stdout);   // AGENTS.md §3: each progress line lands in the terminal immediately
+                    },
+                    [&](const WatchdogAlertEvent& e) {
+                        std::cout << "[watchdog] " << e.summary.substr(0, 220) << '\n';
+                        std::fflush(stdout);
+                    }};
     auto result = queue.run(cfg.profiles, reg, 16);
     if (!result) {
         std::cout << "[rollback] wave aborted: " << result.error().substr(0, 400) << '\n';

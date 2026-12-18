@@ -25,8 +25,11 @@
 
 namespace taipan::harness {
 
-WaveQueue::WaveQueue(std::string repo_dir, std::vector<Wave> waves)
-    : repo_dir_{std::move(repo_dir)}, waves_{std::move(waves)}
+WaveQueue::WaveQueue(std::string repo_dir, std::vector<Wave> waves,
+                     std::function<void(const StepCompletedEvent&)> on_step,
+                     std::function<void(const WatchdogAlertEvent&)> on_watchdog_alert)
+    : repo_dir_{std::move(repo_dir)}, waves_{std::move(waves)}, on_step_{std::move(on_step)},
+      on_watchdog_alert_{std::move(on_watchdog_alert)}
 {}
 
 auto WaveQueue::run(const taipan::llm::HarnessConfig& profiles,
@@ -47,6 +50,17 @@ auto WaveQueue::run(const taipan::llm::HarnessConfig& profiles,
 
         // Fresh microkernel per wave: watchdog counters + history stay per wave.
         Context ctx;
+        // Forward the per-wave bus events to the caller's sinks (the CLI prints
+        // `[step] <tool_name> ok/error` live). The subscriptions are owned by
+        // `ctx` and auto-unsubscribed by ctx.dispose() — they must be installed
+        // BEFORE the AgentLoop mounts its plugins (order is irrelevant for the
+        // snapshot-semantics bus, but the handlers must exist before run()).
+        ctx.subscribe<StepCompletedEvent>([this](const StepCompletedEvent& e) {
+            if (on_step_) on_step_(e);
+        });
+        ctx.subscribe<WatchdogAlertEvent>([this](const WatchdogAlertEvent& e) {
+            if (on_watchdog_alert_) on_watchdog_alert_(e);
+        });
         ctx.install(std::make_unique<WatchdogPlugin>(repo_dir_));
         // tools is borrowed (the test owns the BuiltinToolsPlugin).
         AgentLoop loop{ctx, tools, AgentLoop::Config{profiles, repo_dir_, max_turns}};
