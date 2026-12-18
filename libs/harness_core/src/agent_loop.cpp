@@ -239,8 +239,30 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
             continue;
         }
 
-        if (!res.assistant.content.empty()) {
-            history_.push_back(taipan::llm::ChatMessage{"assistant", res.assistant.content});
+        // Persist the assistant turn in history_ even when content is empty but
+        // tool_calls are present: cloud providers (GigaChat / Cloud.ru) require
+        // the "assistant" message carrying "tool_calls" to precede the "tool"
+        // result, otherwise the second step errors with
+        // "converting tool message: function not found".
+        if (!res.assistant.content.empty() || !res.assistant.tool_calls.empty()) {
+            std::string tc_json;
+            if (!res.assistant.tool_calls.empty()) {
+                tc_json += '[';
+                bool first_tc = true;
+                for (const auto& tc : res.assistant.tool_calls) {
+                    if (!first_tc) tc_json += ','; first_tc = false;
+                    tc_json += "{\"id\":\"";
+                    tc_json += taipan::llm::escape_json_string(tc.id);
+                    tc_json += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                    tc_json += taipan::llm::escape_json_string(tc.name);
+                    tc_json += "\",\"arguments\":\"";
+                    tc_json += taipan::llm::escape_json_string(tc.arguments_json);
+                    tc_json += "\"}}}";
+                }
+                tc_json += ']';
+            }
+            history_.push_back(taipan::llm::ChatMessage{.role = "assistant", .content = res.assistant.content,
+                                                        .tool_calls_json = std::move(tc_json)});
         }
         if (res.assistant.tool_calls.empty()) {
             // No tool calls — the wave's report is the assistant content.
@@ -251,10 +273,12 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
             auto r = tools_.call(tc.name, tc.arguments_json);
             if (!r) {
                 record_step(r.error());
-                history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = "error: " + r.error(), .tool_call_id = tc.id});
+                history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = "error: " + r.error(),
+                                                            .tool_call_id = tc.id, .name = tc.name});
             } else {
                 record_step("");
-                history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = r.value(), .tool_call_id = tc.id});
+                history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = r.value(),
+                                                            .tool_call_id = tc.id, .name = tc.name});
             }
             // An alert may have fired during record_step (synchronous bus):
             // escalate once, or rollback + abort the wave.

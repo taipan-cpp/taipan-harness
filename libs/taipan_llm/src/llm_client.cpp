@@ -481,6 +481,10 @@ auto chat_messages_json(const std::vector<ChatMessage>& msgs) -> std::string
             out += ",\"tool_calls\":";
             out += m.tool_calls_json;
         }
+        if (!m.name.empty()) {
+            out += ",\"name\":";
+            out += escape_json_string(m.name);
+        }
         out += '}';
     }
     out += ']';

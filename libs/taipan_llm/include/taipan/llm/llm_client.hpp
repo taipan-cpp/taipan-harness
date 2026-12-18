@@ -41,6 +41,7 @@ struct ChatMessage {
     std::string content;
     std::string tool_call_id;    // "tool_call_id" for role == "tool" (OpenAI Chat Completions)
     std::string tool_calls_json; // assistant: raw "tool_calls" JSON array (OpenAI schema)
+    std::string name;            // "name" for role == "tool" (function name; GigaChat / Cloud.ru)
 };
 
 // Outcome of one streaming request. `assistant` holds the accumulated SSE

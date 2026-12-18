@@ -581,5 +581,17 @@ TEST(AgentLoop, PostStreamSendsToolsArrayToolChoiceAndToolCallId)
     EXPECT_NE(captured[1].find("\"role\":\"tool\""), std::string::npos) << captured[1];
     EXPECT_NE(captured[1].find("\"tool_call_id\":\"call_1\""), std::string::npos) << captured[1];
 
+    // Turn 2's messages array must also carry the assistant message with the
+    // tool_calls array even though its content is empty (the first turn's
+    // worker reply carried only a tool_call, no content): without it cloud
+    // providers (GigaChat / Cloud.ru) answer "converting tool message: function
+    // not found" on the second step.
+    EXPECT_NE(captured[1].find("\"role\":\"assistant\""), std::string::npos) << captured[1];
+    EXPECT_NE(captured[1].find("\"content\":\"\""), std::string::npos) << captured[1];
+    EXPECT_NE(captured[1].find("\"tool_calls\":["), std::string::npos) << captured[1];
+    EXPECT_NE(captured[1].find("\"name\":\"echo_tool\""), std::string::npos) << captured[1];
+    // The tool result message must carry both tool_call_id and the function name.
+    EXPECT_NE(captured[1].find("\"tool_call_id\":\"call_1\",\"name\":\"echo_tool\""), std::string::npos) << captured[1];
+
     fs::remove_all(tmp, ec);
 }
