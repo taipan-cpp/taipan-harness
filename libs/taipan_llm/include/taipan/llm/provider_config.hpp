@@ -41,6 +41,7 @@ struct ProviderProfile {
     std::int64_t max_tokens{4096};                      // response budget hint
     std::int64_t min_request_interval_ms{0};            // client-side RPM throttle (0 = off; 2500 ≈ 24 RPM)
     bool tls_verify_peer{true};                         // https:// peer verification (opt-out only for self-signed mocks)
+    bool stream{true};                                  // send "stream":true (SSE deltas); false => one plain JSON Chat Completion body (GigaChat tool_calls 422 workaround)
 };
 
 // Two independent profiles: `worker` (default pipeline) and `architect`
@@ -261,6 +262,7 @@ struct RawObject {
     if (auto v = obj["max_tokens"]; !v.empty()) { if (auto n = detail::as_int64(v)) p.max_tokens = *n; }
     if (auto v = obj["min_request_interval_ms"]; !v.empty()) { if (auto n = detail::as_int64(v)) p.min_request_interval_ms = *n; }
     if (auto v = obj["tls_verify_peer"]; !v.empty()) { if (auto b = detail::as_bool(v)) p.tls_verify_peer = *b; }
+    if (auto v = obj["stream"]; !v.empty()) { if (auto b = detail::as_bool(v)) p.stream = *b; }
     return p;
 }
 
@@ -328,7 +330,8 @@ struct RawObject {
            ",\"temperature\":" + std::to_string(p.temperature) +
            ",\"max_tokens\":" + std::to_string(p.max_tokens) +
            ",\"min_request_interval_ms\":" + std::to_string(p.min_request_interval_ms) +
-           ",\"tls_verify_peer\":" + (p.tls_verify_peer ? "true" : "false") + "}";
+           ",\"tls_verify_peer\":" + (p.tls_verify_peer ? "true" : "false") +
+           ",\"stream\":" + (p.stream ? "true" : "false") + "}";
 }
 
 [[nodiscard]] inline auto harness_config_to_json(const HarnessConfig& c) -> std::string

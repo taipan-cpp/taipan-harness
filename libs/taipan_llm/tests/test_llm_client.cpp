@@ -148,15 +148,15 @@ struct MockServer {
     std::uint16_t port{0};
 };
 
-static auto make_mock_server(const std::string& sse_body) -> MockServer
+static auto make_mock_server(const std::string& sse_body, const std::string& content_type = "text/event-stream") -> MockServer
 {
     static std::string g_sse;           // stable storage for the middleware closure
     g_sse = sse_body;
     MockServer ms;
-    ms.router.use([](web::RequestHead& head, web::ByteStream&, web::AbortSignal&, web::Router::NextFn& next)
+    ms.router.use([content_type](web::RequestHead& head, web::ByteStream&, web::AbortSignal&, web::Router::NextFn& next)
                   -> web::RawResponse {
         if (head.method == web::HttpMethod::Post && head.path == "/v1/chat/completions") {
-            return web::RawResponse{200, {{"Content-Type", "text/event-stream"}}, g_sse};
+            return web::RawResponse{200, {{"Content-Type", content_type}}, g_sse};
         }
         return next();
     });
@@ -170,11 +170,11 @@ static auto make_mock_server(const std::string& sse_body) -> MockServer
 
 TEST(Config, WorkerArchitectProxyRoundTrip)
 {
-    const std::string doc = R"({
+    const std::string doc = R"json({
         "worker": {"name":"worker","base_url":"https://api.gigachat.ru","api_key_env":"GIGACHAT_TOKEN","model":"GigaChat-Pro","proxy_url":"","timeout_ms":20000,"temperature":0.3,"max_tokens":2048},
         "architect": {"name":"architect","base_url":"http://127.0.0.1:8080","api_key_env":"ARCH_KEY","model":"arch-1","proxy_url":"socks5h://127.0.0.1:1080","timeout_ms":60000,"temperature":1.0,"max_tokens":8192},
         "proxy_url": "http://proxy.local:3128"
-    })";
+    })json";
     auto r = parse_harness_config(doc);
     ASSERT_TRUE(r) << config_error_name(r.error().kind);
     const auto& c = *r;
@@ -211,24 +211,24 @@ TEST(Config, EnvProxyOverlayAndMissingWorker)
     EXPECT_EQ(effective_proxy_url(c, c.worker), "http://https:8080");
     ::unsetenv("HTTPS_PROXY"); ::unsetenv("HTTP_PROXY"); ::unsetenv("ALL_PROXY");
 
-    auto noarch = parse_harness_config(R"({"worker":{"name":"w","base_url":"x","api_key_env":"k","model":"m","proxy_url":"","timeout_ms":1,"temperature":0,"max_tokens":1}})");
+    auto noarch = parse_harness_config(R"json({"worker":{"name":"w","base_url":"x","api_key_env":"k","model":"m","proxy_url":"","timeout_ms":1,"temperature":0,"max_tokens":1}})json");
     ASSERT_TRUE(noarch) << config_error_name(noarch.error().kind);
     EXPECT_FALSE(noarch->architect.has_value());
     EXPECT_FALSE(noarch->proxy_url.has_value());
 
-    auto noworker = parse_harness_config(R"({"architect":{"name":"a","base_url":"x","api_key_env":"k","model":"m","proxy_url":"","timeout_ms":1,"temperature":0,"max_tokens":1}})");
+    auto noworker = parse_harness_config(R"json({"architect":{"name":"a","base_url":"x","api_key_env":"k","model":"m","proxy_url":"","timeout_ms":1,"temperature":0,"max_tokens":1}})json");
     ASSERT_FALSE(noworker);
     EXPECT_EQ(noworker.error().kind, ConfigErrorKind::MissingRequiredField);
 
-    auto no_worker_key = parse_harness_config(R"({"x":1})");
+    auto no_worker_key = parse_harness_config(R"json({"x":1})json");
     ASSERT_FALSE(no_worker_key);
     EXPECT_EQ(no_worker_key.error().kind, ConfigErrorKind::MissingRequiredField);
 
     // Tolerant scanner: a value that is not an object is still a hard error
     // (MalformedJson from the nested profile parse) — never an Ok.
-    auto bad_value = parse_harness_config(R"({"worker": 5})");
+    auto bad_value = parse_harness_config(R"json({"worker": 5})json");
     EXPECT_FALSE(bad_value);
-    auto truncated = parse_harness_config(R"({"worker": )");
+    auto truncated = parse_harness_config(R"json({"worker": )json");
     EXPECT_FALSE(truncated);   // incomplete document must never parse as Ok
 }
 
@@ -238,10 +238,10 @@ TEST(SseParser, TornChunksContentAndReasoning)
 {
     // content + reasoning_content deltas torn at 1..3 byte boundaries.
     const std::string body = openai_sse({
-        R"({"choices":[{"delta":{"content":"Hel"}}])",
-        R"({"choices":[{"delta":{"content":"lo, "}}])",
-        R"({"choices":[{"delta":{"reasoning_content":"think"}}])",
-        R"({"choices":[{"delta":{"reasoning_content":"ing"}}])",
+        R"json({"choices":[{"delta":{"content":"Hel"}}])json",
+        R"json({"choices":[{"delta":{"content":"lo, "}}])json",
+        R"json({"choices":[{"delta":{"reasoning_content":"think"}}])json",
+        R"json({"choices":[{"delta":{"reasoning_content":"ing"}}])json",
     });
     SseParser p;
     int tokens = 0;
@@ -266,10 +266,10 @@ TEST(SseParser, ParallelToolCallsAndFailFastSweep)
     // spread across deltas; call 1 ends with deliberately UNBALANCED JSON so
     // end_stream() must flag malformed_json (Fail-Fast, Wave 4.1 §3).
     const std::string body = openai_sse({
-        R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_019","function":{"name":"read_","arguments":"{\"p"}}]}}]})",
-        R"({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_020","function":{"name":"write_","arguments":"{"}}]}}]})",
-        R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"ath\":\"/tmp/x\"}"}}]}}])",
-        R"({"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"a\":1"}}]}}]})",  // unbalanced: no closing brace
+        R"json({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_019","function":{"name":"read_","arguments":"{\"p"}}]}}]})json",
+        R"json({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_020","function":{"name":"write_","arguments":"{"}}]}}]})json",
+        R"json({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"ath\":\"/tmp/x\"}"}}]}}])json",
+        R"json({"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"a\":1"}}]}}]})json",  // unbalanced: no closing brace
     });
     SseParser p;
     int finished = 0;
@@ -283,7 +283,7 @@ TEST(SseParser, ParallelToolCallsAndFailFastSweep)
     ASSERT_EQ(msg.tool_calls.size(), 2u);
     EXPECT_EQ(msg.tool_calls[0].id, "call_019");
     EXPECT_EQ(msg.tool_calls[0].name, "read_file");
-    EXPECT_EQ(msg.tool_calls[0].arguments_json, R"({"path":"/tmp/x"})");
+    EXPECT_EQ(msg.tool_calls[0].arguments_json, R"json({"path":"/tmp/x"})json");
     EXPECT_FALSE(msg.tool_calls[0].malformed_json) << "balanced JSON must NOT be flagged";
     EXPECT_EQ(msg.tool_calls[1].id, "call_020");
     EXPECT_EQ(msg.tool_calls[1].name, "write_");
@@ -397,9 +397,89 @@ struct RawCapture {
     return rc;
 }
 
+// Raw one-shot TCP mock that captures the request HEADERS verbatim (not just
+// the body) and replies a caller-chosen body with a caller-chosen Content-Type
+// (defaults to the plain JSON Chat Completion shape used by stream:false).
+[[nodiscard]] static auto make_raw_capture_server_json(const std::string& reply_body, std::string& captured_body,
+                                                       std::string& captured_head, const std::string& content_type = "application/json") -> RawCapture
+{
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) throw std::runtime_error("raw json mock: socket() failed");
+    const int on = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    if (::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(listen_fd);
+        throw std::runtime_error("raw json mock: bind() failed");
+    }
+    socklen_t addr_len = sizeof(addr);
+    ::getsockname(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), &addr_len);
+    const std::uint16_t port = ::ntohs(addr.sin_port);
+    if (::listen(listen_fd, 4) < 0) {
+        ::close(listen_fd);
+        throw std::runtime_error("raw json mock: listen() failed");
+    }
+
+    RawCapture rc;
+    rc.port = port;
+    rc.worker = std::thread{[listen_fd, &reply_body, &captured_body, &captured_head, content_type] {
+        struct ListenGuard { int fd; ~ListenGuard() noexcept { ::close(fd); } } lg{listen_fd};
+        struct sockaddr_in c {};
+        socklen_t clen = sizeof(c);
+        const int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&c), &clen, SOCK_CLOEXEC);
+        if (cfd < 0) return;
+        struct ConnGuard { int fd; ~ConnGuard() noexcept { ::close(fd); } } cg{cfd};
+        char buf[4096];
+        std::string req;
+        struct timeval tv {};
+        tv.tv_sec = 2; tv.tv_usec = 0;
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        for (;;) {
+            const int n = ::recv(cfd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<std::size_t>(n));
+            if (req.find("\r\n\r\n") != std::string::npos) break;
+        }
+        const auto head_end = req.find("\r\n\r\n");
+        if (head_end != std::string::npos) {
+            captured_head = req.substr(0, head_end);
+            std::string_view headers{req};
+            headers = headers.substr(0, head_end);
+            std::size_t cl = 0;
+            for (std::size_t i = 0; i + 14 <= headers.size(); ) {
+                const auto nl = headers.find("\r\n", i);
+                const auto line = headers.substr(i, nl - i);
+                if (line.starts_with("Content-Length:") || line.starts_with("content-length:")) {
+                    auto digits = line.substr(15);
+                    while (!digits.empty() && (digits.front() == ' ' || digits.front() == '\t')) digits.remove_prefix(1);
+                    std::from_chars(digits.data(), digits.data() + digits.size(), cl);
+                    break;
+                }
+                if (nl == std::string_view::npos) break;
+                i = nl + 2;
+            }
+            const std::size_t body_start = head_end + 4;
+            while (req.size() - body_start < cl) {
+                const int n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<std::size_t>(n));
+            }
+            if (body_start + cl <= req.size()) captured_body = req.substr(body_start, cl);
+        }
+        const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type +
+                                 "\r\nConnection: close\r\nContent-Length: " + std::to_string(reply_body.size()) +
+                                 "\r\n\r\n" + reply_body;
+        send_all(cfd, resp);
+    }};
+    return rc;
+}
+
 TEST(LlmClientIntegration, PostStreamSendsToolsArrayAndToolChoice)
 {
-    const std::string sse = openai_sse({R"({"choices":[{"delta":{"content":"ok"}}]})"});
+    const std::string sse = openai_sse({R"json({"choices":[{"delta":{"content":"ok"}}]})json"});
     std::string captured_body;
     auto cap = make_raw_capture_server(sse, captured_body);
     ASSERT_NE(cap.port, 0);
@@ -410,8 +490,8 @@ TEST(LlmClientIntegration, PostStreamSendsToolsArrayAndToolChoice)
     prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
 
     LlmClient client;
-    const std::string tools_json = R"([{"type":"function","function":{"name":"run_command","description":"run","parameters":{}}}])";
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {}, tools_json);
+    const std::string tools_json = R"json([{"type":"function","function":{"name":"run_command","description":"run","parameters":{}}}])json";
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json", {}, tools_json);
     if (cap.worker.joinable()) cap.worker.join();
 
     EXPECT_EQ(res.http_status, 200);
@@ -424,7 +504,7 @@ TEST(LlmClient, ChatMessagesJsonSerializesToolCallIdAndToolCalls)
 {
     const std::vector<ChatMessage> msgs = {
         {.role = "user", .content = "ping"},
-        {.role = "assistant", .content = "calling", .tool_calls_json = R"([{"id":"call_9","type":"function","function":{"name":"echo","arguments":"{}"}}])"},
+        {.role = "assistant", .content = "calling", .tool_calls_json = R"json([{"id":"call_9","type":"function","function":{"name":"echo","arguments":"{}"}}])json"},
         {.role = "tool", .content = "echo: ok", .tool_call_id = "call_9"},
     };
     const auto json = chat_messages_json(msgs);
@@ -440,7 +520,7 @@ TEST(LlmClient, ChatMessagesJsonEmptyAssistantContentIsNullWithToolCalls)
     // `"tool_calls":[...]` combination: an assistant message whose text is
     // empty but which carries tool_calls MUST serialize `"content":null`.
     const std::vector<ChatMessage> msgs = {
-        {.role = "assistant", .content = "", .tool_calls_json = R"([{"id":"call_9","type":"function","function":{"name":"echo","arguments":"{}"}}])"},
+        {.role = "assistant", .content = "", .tool_calls_json = R"json([{"id":"call_9","type":"function","function":{"name":"echo","arguments":"{}"}}])json"},
     };
     const auto json = chat_messages_json(msgs);
     EXPECT_NE(json.find("\"role\":\"assistant\""), std::string::npos) << json;
@@ -450,8 +530,8 @@ TEST(LlmClient, ChatMessagesJsonEmptyAssistantContentIsNullWithToolCalls)
 
     // Non-empty assistant content and tool messages keep the JSON string.
     const std::vector<ChatMessage> with_text = {
-        {.role = "assistant", .content = "calling", .tool_calls_json = R"([{"id":"call_9","type":"function","function":{"name":"echo","arguments":"{}"}}])"},
-        {.role = "tool", .content = R"({"result":"ok"})", .tool_call_id = "call_9", .name = "echo"},
+        {.role = "assistant", .content = "calling", .tool_calls_json = R"json([{"id":"call_9","type":"function","function":{"name":"echo","arguments":"{}"}}])json"},
+        {.role = "tool", .content = R"json({"result":"ok"})json", .tool_call_id = "call_9", .name = "echo"},
     };
     const auto json2 = chat_messages_json(with_text);
     EXPECT_NE(json2.find("\"content\":\"calling\""), std::string::npos) << json2;
@@ -462,8 +542,8 @@ TEST(LlmClient, ChatMessagesJsonEmptyAssistantContentIsNullWithToolCalls)
 TEST(LlmClientIntegration, DirectMockServerStreamingToolCalls)
 {
     const std::string sse = openai_sse({
-        R"({"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"id":"call_7","function":{"name":"run_comm","arguments":"{\"cmd\":\""}}]}}]})",
-        R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"and","arguments":"git status\"}"}}]}}]})",
+        R"json({"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"id":"call_7","function":{"name":"run_comm","arguments":"{\"cmd\":\""}}]}}]})json",
+        R"json({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"and","arguments":"git status\"}"}}]}}]})json",
     });
     auto ms = make_mock_server(sse);
     ASSERT_NE(ms.port, 0);
@@ -476,7 +556,7 @@ TEST(LlmClientIntegration, DirectMockServerStreamingToolCalls)
     std::vector<std::string> tokens;
     int finished_cb = 0;
     LlmClient client;
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])",
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json",
                                   [&](std::string_view delta, bool finished) {
                                       if (!delta.empty()) tokens.push_back(std::string{delta});
                                       if (finished) ++finished_cb;
@@ -489,7 +569,7 @@ TEST(LlmClientIntegration, DirectMockServerStreamingToolCalls)
     ASSERT_EQ(res.assistant.tool_calls.size(), 1u);
     EXPECT_EQ(res.assistant.tool_calls[0].id, "call_7");
     EXPECT_EQ(res.assistant.tool_calls[0].name, "run_command");
-    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"({"cmd":"git status"})");
+    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"json({"cmd":"git status"})json");
     EXPECT_FALSE(res.assistant.tool_calls[0].malformed_json);
     EXPECT_FALSE(res.tool_calls_malformed);
     EXPECT_GT(tokens.size(), 0u);         // on_token fired per data payload, in wire order
@@ -499,7 +579,7 @@ TEST(LlmClientIntegration, DirectMockServerStreamingToolCalls)
 TEST(LlmClientIntegration, TransparentHttpProxyPath)
 {
     const std::string sse = openai_sse({
-        R"({"choices":[{"delta":{"content":"via-proxy"}}]})",
+        R"json({"choices":[{"delta":{"content":"via-proxy"}}]})json",
     });
     auto proxy_ms = make_mock_server(sse);   // the "proxy" speaks SSE itself
     ASSERT_NE(proxy_ms.port, 0);
@@ -518,7 +598,7 @@ TEST(LlmClientIntegration, TransparentHttpProxyPath)
 
     int finished_cb = 0;
     LlmClient client;
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])",
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json",
                                   [&](std::string_view, bool finished) { if (finished) ++finished_cb; });
     proxy_ms.server->stop(); proxy_ms.server->join();
 
@@ -531,7 +611,7 @@ TEST(LlmClientIntegration, TransparentHttpProxyPath)
 TEST(LlmClientIntegration, FailFastOnWireAndSocks5OutOfScope)
 {
     const std::string sse = openai_sse({
-        R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"bad","arguments":"{\"a\":"}}]}}]})",
+        R"json({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"bad","arguments":"{\"a\":"}}]}}]})json",
     });
     auto ms = make_mock_server(sse);
     ASSERT_NE(ms.port, 0);
@@ -542,7 +622,7 @@ TEST(LlmClientIntegration, FailFastOnWireAndSocks5OutOfScope)
     prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
 
     LlmClient client;
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json", {});
     ms.server->stop(); ms.server->join();
 
     EXPECT_EQ(res.http_status, 200);
@@ -551,13 +631,13 @@ TEST(LlmClientIntegration, FailFastOnWireAndSocks5OutOfScope)
     EXPECT_TRUE(res.assistant.tool_calls[0].malformed_json);
     EXPECT_TRUE(res.tool_calls_malformed);                 // Fail-Fast tripwire on the result
     EXPECT_EQ(res.assistant.tool_calls[0].name, "bad");
-    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"({"a":)");
+    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"json({"a":)json");
 
     // SOCKS5 URLs are typed out-of-scope errors in Wave 4.1, never a mis-dial.
     ProviderProfile socks;
     socks.name = "worker"; socks.base_url = "http://127.0.0.1:9999/v1/chat/completions";
     socks.proxy_url = "socks5h://127.0.0.1:1080"; socks.model = "m"; socks.timeout_ms = 1000;
-    auto socks_res = client.post_stream(socks, R"([{"role":"user","content":"x"}])", {});
+    auto socks_res = client.post_stream(socks, R"json([{"role":"user","content":"x"}])json", {});
     EXPECT_FALSE(socks_res.error_text.empty());
     EXPECT_NE(socks_res.error_text.find("SOCKS5"), std::string::npos);
 }
@@ -577,22 +657,22 @@ TEST(LlmClient, ChatMessagesJsonGigaChatMultiTurnToolShape)
     const std::vector<ChatMessage> msgs = {
         {.role = "system", .content = "You are a coding agent."},
         {.role = "user", .content = "ping"},
-        {.role = "assistant", .content = "", .tool_calls_json = R"([{"id":"call_1","type":"function","function":{"name":"echo_tool","arguments":"{}"}}])"},
-        {.role = "tool", .content = R"({"result":"echo: ok"})", .tool_call_id = "call_1", .name = "echo_tool"},
+        {.role = "assistant", .content = "", .tool_calls_json = R"json([{"id":"call_1","type":"function","function":{"name":"echo_tool","arguments":"{}"}}])json"},
+        {.role = "tool", .content = R"json({"result":"echo: ok"})json", .tool_call_id = "call_1", .name = "echo_tool"},
     };
     const auto json = chat_messages_json(msgs);
-    EXPECT_NE(json.find(R"({"role":"system","content":"You are a coding agent."})"), std::string::npos) << json;
-    EXPECT_NE(json.find(R"({"role":"user","content":"ping"})"), std::string::npos) << json;
-    EXPECT_NE(json.find(R"({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"echo_tool","arguments":"{}"}}]})"), std::string::npos)
+    EXPECT_NE(json.find(R"json({"role":"system","content":"You are a coding agent."})json"), std::string::npos) << json;
+    EXPECT_NE(json.find(R"json({"role":"user","content":"ping"})json"), std::string::npos) << json;
+    EXPECT_NE(json.find(R"json({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"echo_tool","arguments":"{}"}}]})json"), std::string::npos)
         << json;
-    EXPECT_NE(json.find(R"({"role":"tool","content":"{\"result\":\"echo: ok\"}","tool_call_id":"call_1","name":"echo_tool"})"), std::string::npos)
+    EXPECT_NE(json.find(R"json({"role":"tool","content":"{\"result\":\"echo: ok\"}","tool_call_id":"call_1","name":"echo_tool"})json"), std::string::npos)
         << json;
     // No empty-value noise anywhere in the serialized array.
-    EXPECT_EQ(json.find(R"("tool_call_id":"")"), std::string::npos) << json;
-    EXPECT_EQ(json.find(R"("name":"")"), std::string::npos) << json;
-    EXPECT_EQ(json.find(R"("content":""")"), std::string::npos) << json;
+    EXPECT_EQ(json.find(R"json("tool_call_id":"")json"), std::string::npos) << json;
+    EXPECT_EQ(json.find(R"json("name":"")json"), std::string::npos) << json;
+    EXPECT_EQ(json.find(R"json("content":""")json"), std::string::npos) << json;
     // The tool result content must never be the JSON null literal.
-    EXPECT_EQ(json.find(R"("role":"tool","content":null")"), std::string::npos) << json;
+    EXPECT_EQ(json.find(R"json("role":"tool","content":null")json"), std::string::npos) << json;
 }
 
 // --- 4. CONNECT tunnel handshake (https base_url through an http proxy) -------
@@ -644,7 +724,7 @@ TEST(LlmClientIntegration, ConnectTunnelHandshakeThroughProxy)
     prof.model = "mock-1"; prof.timeout_ms = 2000; prof.temperature = 0; prof.max_tokens = 4;
 
     LlmClient client;
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"x"}])", {});
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"x"}])json", {});
     acceptor.join();
     ::close(listen_fd);
 
@@ -698,7 +778,7 @@ struct MockServer429 {
 
 TEST(Config, ProviderMinRequestIntervalRoundTrips)
 {
-    const std::string doc = R"({"worker":{"name":"worker","base_url":"http://127.0.0.1:9999/v1/chat/completions","api_key_env":"K","model":"m","proxy_url":"","timeout_ms":5000,"temperature":0,"max_tokens":4,"min_request_interval_ms":2500}})";
+    const std::string doc = R"json({"worker":{"name":"worker","base_url":"http://127.0.0.1:9999/v1/chat/completions","api_key_env":"K","model":"m","proxy_url":"","timeout_ms":5000,"temperature":0,"max_tokens":4,"min_request_interval_ms":2500}})json";
     auto r = taipan::llm::parse_harness_config(doc);
     ASSERT_TRUE(r);
     EXPECT_EQ(r->worker.min_request_interval_ms, 2500);
@@ -715,7 +795,7 @@ TEST(Config, ProviderMinRequestIntervalRoundTrips)
 
 TEST(LlmClientIntegration, MinRequestIntervalGatesConsecutivePosts)
 {
-    const std::string sse = openai_sse({R"({"choices":[{"delta":{"content":"one"}}]})"});
+    const std::string sse = openai_sse({R"json({"choices":[{"delta":{"content":"one"}}]})json"});
     auto ms = make_mock_server(sse);
     ASSERT_NE(ms.port, 0);
 
@@ -727,9 +807,9 @@ TEST(LlmClientIntegration, MinRequestIntervalGatesConsecutivePosts)
 
     taipan::llm::LlmClient client;
     const auto t0 = std::chrono::steady_clock::now();
-    auto r1 = client.post_stream(prof, R"([{"role":"user","content":"a"}])", {});
+    auto r1 = client.post_stream(prof, R"json([{"role":"user","content":"a"}])json", {});
     ASSERT_TRUE(r1.error_text.empty()) << r1.error_text;
-    auto r2 = client.post_stream(prof, R"([{"role":"user","content":"b"}])", {});
+    auto r2 = client.post_stream(prof, R"json([{"role":"user","content":"b"}])json", {});
     ASSERT_TRUE(r2.error_text.empty()) << r2.error_text;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 
@@ -745,7 +825,7 @@ TEST(LlmClientIntegration, Http429GetsExponentialBackoffRetries)
     auto script = std::make_shared<ScriptedMock429>();
     script->statuses = {429, 429, 200};
     script->bodies = {std::string{}, std::string{},
-                      openai_sse({R"({"choices":[{"delta":{"content":"after-429"}}]})"})};
+                      openai_sse({R"json({"choices":[{"delta":{"content":"after-429"}}]})json"})};
     auto ms = make_scripted_server_429(script);
     ASSERT_NE(ms.port, 0);
 
@@ -755,7 +835,7 @@ TEST(LlmClientIntegration, Http429GetsExponentialBackoffRetries)
     prof.model = "mock-1"; prof.timeout_ms = 8000; prof.temperature = 0; prof.max_tokens = 8;
 
     taipan::llm::LlmClient client;
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json", {});
     ms.server->stop(); ms.server->join();
 
     EXPECT_EQ(script->calls.load(), 3);
@@ -970,7 +1050,7 @@ struct HttpsMock {
 TEST(LlmClientIntegration, HttpsMockServerStreamingToolCalls)
 {
     const std::string sse = openai_sse({
-        R"({"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"id":"call_7","function":{"name":"run_comm","arguments":"{\"cmd\":\"x\"}"}}]}}]})",
+        R"json({"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"id":"call_7","function":{"name":"run_comm","arguments":"{\"cmd\":\"x\"}"}}]}}]})json",
     });
     auto ms = make_https_mock(sse);
     ASSERT_NE(ms->port, 0);
@@ -987,7 +1067,7 @@ TEST(LlmClientIntegration, HttpsMockServerStreamingToolCalls)
     std::vector<std::string> tokens;
     int finished_cb = 0;
     taipan::llm::LlmClient client;
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])",
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json",
                                   [&](std::string_view delta, bool finished) {
                                       if (!delta.empty()) tokens.push_back(std::string{delta});
                                       if (finished) ++finished_cb;
@@ -999,7 +1079,7 @@ TEST(LlmClientIntegration, HttpsMockServerStreamingToolCalls)
     ASSERT_EQ(res.assistant.tool_calls.size(), 1u);
     EXPECT_EQ(res.assistant.tool_calls[0].id, "call_7");
     EXPECT_EQ(res.assistant.tool_calls[0].name, "run_comm");
-    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"({"cmd":"x"})");
+    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"json({"cmd":"x"})json");
     EXPECT_FALSE(res.assistant.tool_calls[0].malformed_json);
     EXPECT_FALSE(res.tool_calls_malformed);
     EXPECT_GT(tokens.size(), 0u);         // on_token fired per data payload, in wire order
@@ -1008,7 +1088,7 @@ TEST(LlmClientIntegration, HttpsMockServerStreamingToolCalls)
 
 TEST(LlmClientIntegration, HttpsMockServer400BodyReachesErrorText)
 {
-    const std::string body = R"({"error":{"message":"bad request cause","type":"invalid_request"}})";
+    const std::string body = R"json({"error":{"message":"bad request cause","type":"invalid_request"}})json";
     auto ms = make_https_mock(body, 400);
     ASSERT_NE(ms->port, 0);
 
@@ -1022,7 +1102,7 @@ TEST(LlmClientIntegration, HttpsMockServer400BodyReachesErrorText)
     prof.tls_verify_peer = false;
 
     taipan::llm::LlmClient client;
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json", {});
 
     EXPECT_EQ(res.http_status, 400);
     EXPECT_NE(res.error_text.find("HTTP 400"), std::string::npos) << res.error_text;
@@ -1032,7 +1112,7 @@ TEST(LlmClientIntegration, HttpsMockServer400BodyReachesErrorText)
 
 TEST(LlmClientIntegration, HttpsMockServer422ChunkedBodyReachesErrorText)
 {
-    const std::string body = R"({"error":{"message":"validation failed: content must be object","type":"invalid_request"}})";
+    const std::string body = R"json({"error":{"message":"validation failed: content must be object","type":"invalid_request"}})json";
     auto ms = make_https_mock(body, 422, true /* chunked */);
     ASSERT_NE(ms->port, 0);
 
@@ -1046,7 +1126,7 @@ TEST(LlmClientIntegration, HttpsMockServer422ChunkedBodyReachesErrorText)
     prof.tls_verify_peer = false;
 
     taipan::llm::LlmClient client;
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json", {});
 
     EXPECT_EQ(res.http_status, 422);
     EXPECT_NE(res.error_text.find("HTTP 422"), std::string::npos) << res.error_text;
@@ -1131,6 +1211,163 @@ TEST(LlmClientIntegration, HttpsMockServer422ChunkedBodyReachesErrorText)
     }};
 }
 
+TEST(Config, ProviderStreamRoundTrips)
+{
+    // Default backwards compatibility: absent "stream" => true (SSE deltas).
+    auto r = taipan::llm::parse_provider_profile(R"json({"name":"w","base_url":"x","api_key_env":"k","model":"m","proxy_url":"","timeout_ms":1,"temperature":0,"max_tokens":1})json");
+    ASSERT_TRUE(r) << config_error_name(r.error().kind);
+    EXPECT_TRUE(r->stream);
+    // Explicit false survives parsing and the hand-rolled serializer round-trip.
+    auto r2 = taipan::llm::parse_provider_profile(R"json({"name":"w","base_url":"x","api_key_env":"k","model":"m","proxy_url":"","timeout_ms":1,"temperature":0,"max_tokens":1,"stream":false})json");
+    ASSERT_TRUE(r2);
+    EXPECT_FALSE(r2->stream);
+    EXPECT_NE(taipan::llm::provider_profile_to_json(*r2).find("\"stream\":false"), std::string::npos);
+    taipan::llm::HarnessConfig c;
+    c.worker.name = "w"; c.worker.base_url = "http://h:1"; c.worker.api_key_env = "k";
+    c.worker.model = "m"; c.worker.timeout_ms = 1; c.worker.temperature = 0; c.worker.max_tokens = 1;
+    auto round = taipan::llm::harness_config_to_json(c);
+    EXPECT_NE(round.find("\"stream\":true"), std::string::npos) << round;
+    auto r3 = taipan::llm::parse_harness_config(round);
+    ASSERT_TRUE(r3);
+    EXPECT_TRUE(r3->worker.stream);
+}
+
+TEST(LlmClientIntegration, NonStreamingJsonBodyParsesContentReasoningAndToolCalls)
+{
+    // stream:false: the peer returns ONE plain JSON Chat Completion body
+    // (Content-Type: application/json), not an SSE stream. The client must
+    // walk choices[0].message and fire on_token exactly ONCE (finished=true).
+    const std::string body = R"json({"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok","reasoning_content":"thinking","tool_calls":[{"id":"call_7","type":"function","function":{"name":"run_comm","arguments":"{\"cmd\":\"git status\"}"}}]},"finish_reason":"tool_calls"}]})json";
+    auto ms = make_mock_server(body, "application/json");
+    ASSERT_NE(ms.port, 0);
+
+    ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
+    prof.stream = false;
+
+    std::vector<std::string> tokens;
+    int finished_cb = 0;
+    LlmClient client;
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json",
+                                  [&](std::string_view delta, bool finished) {
+                                      if (!delta.empty()) tokens.push_back(std::string{delta});
+                                      if (finished) ++finished_cb;
+                                  });
+    ms.server->stop(); ms.server->join();
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.error_text.empty()) << res.error_text;
+    EXPECT_EQ(res.assistant.content, "ok");
+    EXPECT_EQ(res.assistant.reasoning_content, "thinking");
+    EXPECT_TRUE(res.assistant.stream_finished);
+    ASSERT_EQ(res.assistant.tool_calls.size(), 1u);
+    EXPECT_EQ(res.assistant.tool_calls[0].id, "call_7");
+    EXPECT_EQ(res.assistant.tool_calls[0].name, "run_comm");
+    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"json({"cmd":"git status"})json");
+    EXPECT_FALSE(res.assistant.tool_calls[0].malformed_json) << "balanced JSON must NOT be flagged";
+    EXPECT_FALSE(res.tool_calls_malformed);
+    EXPECT_EQ(tokens.size(), 0u);             // no SSE delta stream in this mode
+    EXPECT_EQ(finished_cb, 1);                // terminal callback exactly once
+    // The request body must carry "stream":false (Cloud.ru / GigaChat 422 fix).
+    // Captured via the raw server is unnecessary here: build_request is covered
+    // by the Config round-trip plus Http422 tests; the body flag is asserted
+    // by NonStreamingRequestBodyCarriesStreamFalse below.
+}
+
+TEST(LlmClientIntegration, NonStreamingJsonBodyFailFastMalformedToolArguments)
+{
+    // stream:false + tool_calls whose function.arguments is NOT a complete JSON
+    // value: the same Fail-Fast tripwire as the SSE path must fire — the whole
+    // request becomes a model error, never a silently truncated tool call.
+    const std::string body = R"json({"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_9","type":"function","function":{"name":"bad","arguments":"{\"a\":)"}}]}}]})json";
+    auto ms = make_mock_server(body, "application/json");
+    ASSERT_NE(ms.port, 0);
+
+    ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
+    prof.stream = false;
+
+    LlmClient client;
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json", {});
+    ms.server->stop(); ms.server->join();
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.error_text.empty()) << res.error_text;
+    ASSERT_EQ(res.assistant.tool_calls.size(), 1u);
+    EXPECT_EQ(res.assistant.tool_calls[0].name, "bad");
+    const std::string expected_bad_args = "{\"a\":)";
+    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, expected_bad_args) << "ARGS=[" << res.assistant.tool_calls[0].arguments_json << "]";
+    EXPECT_TRUE(res.assistant.tool_calls[0].malformed_json) << "unbalanced arguments must trip Fail-Fast";
+    EXPECT_TRUE(res.assistant.saw_error);
+    EXPECT_TRUE(res.tool_calls_malformed);                 // Fail-Fast tripwire on the result
+    EXPECT_TRUE(res.assistant.stream_finished);
+}
+
+TEST(LlmClientIntegration, StreamTrueJsonReplyIsParsedAsPlainJsonToo)
+{
+    // The "or" clause of the contract: even with stream:true (default), a peer
+    // that answers application/json instead of text/event-stream (a gateway
+    // ignoring the flag) is parsed as the plain JSON body — not fed to the
+    // SSE parser, which would yield an empty assistant message.
+    const std::string body = R"json({"choices":[{"index":0,"message":{"role":"assistant","content":"ignored-stream-flag","tool_calls":[{"id":"call_1","type":"function","function":{"name":"echo","arguments":"{}"}}]}}]})json";
+    auto ms = make_mock_server(body, "application/json");
+    ASSERT_NE(ms.port, 0);
+
+    ProviderProfile prof;                       // stream defaults to true
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
+
+    LlmClient client;
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json", {});
+    ms.server->stop(); ms.server->join();
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.error_text.empty()) << res.error_text;
+    EXPECT_EQ(res.assistant.content, "ignored-stream-flag");
+    ASSERT_EQ(res.assistant.tool_calls.size(), 1u);
+    EXPECT_EQ(res.assistant.tool_calls[0].id, "call_1");
+    EXPECT_EQ(res.assistant.tool_calls[0].name, "echo");
+    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, "{}");
+    EXPECT_FALSE(res.assistant.tool_calls[0].malformed_json);
+    EXPECT_FALSE(res.tool_calls_malformed);
+    EXPECT_TRUE(res.assistant.stream_finished);
+}
+
+TEST(LlmClientIntegration, NonStreamingRequestBodyCarriesStreamFalse)
+{
+    // Raw one-shot capture: stream:false must put "stream":false (never true)
+    // into the POST body and drop "Accept: text/event-stream" in favour of
+    // "Accept: application/json".
+    const std::string body = R"json({"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]})json";
+    std::string captured_body;
+    std::string captured_head;
+    auto cap = make_raw_capture_server_json(body, captured_body, captured_head);
+    ASSERT_NE(cap.port, 0);
+
+    ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(cap.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
+    prof.stream = false;
+
+    LlmClient client;
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json", {});
+    if (cap.worker.joinable()) cap.worker.join();
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.error_text.empty()) << res.error_text;
+    EXPECT_NE(captured_body.find("\"stream\":false"), std::string::npos) << captured_body;
+    EXPECT_EQ(captured_body.find("\"stream\":true"), std::string::npos) << captured_body;
+    EXPECT_NE(captured_head.find("Accept: application/json"), std::string::npos) << captured_head;
+    EXPECT_EQ(captured_head.find("Accept: text/event-stream"), std::string::npos) << captured_head;
+    EXPECT_EQ(captured_head.find("Cache-Control: no-cache"), std::string::npos) << captured_head;
+}
+
 TEST(LlmClientIntegration, Http422ChunkedBodyTwoSendsReachesErrorText)
 {
     // Cloud.ru / GigaChat shape: the 422 body is `Transfer-Encoding: chunked`
@@ -1140,7 +1377,7 @@ TEST(LlmClientIntegration, Http422ChunkedBodyTwoSendsReachesErrorText)
     // epoll_wait timeout and decoded a truncated body (the raw "0" surfaced
     // in error_text); the fix keeps draining the error body until the
     // terminator lands.
-    const std::string body = R"({"error":{"message":"validation failed: content must be object","type":"invalid_request"}})";
+    const std::string body = R"json({"error":{"message":"validation failed: content must be object","type":"invalid_request"}})json";
     std::uint16_t port = 0;
     auto worker = make_raw_chunked_422_twosend_server(body, port, 300'000 /* gap us */);
     ASSERT_NE(port, 0);
@@ -1154,7 +1391,7 @@ TEST(LlmClientIntegration, Http422ChunkedBodyTwoSendsReachesErrorText)
     prof.max_tokens = 4;
 
     taipan::llm::LlmClient client;
-    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json", {});
     if (worker.joinable()) worker.join();
 
     EXPECT_EQ(res.http_status, 422);

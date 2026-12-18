@@ -376,14 +376,22 @@ struct DialOutcome { int fd{-1}; std::string error; };
     req += "POST " + target.path + " HTTP/1.1\r\n";
     req += "Host: " + target.host + "\r\n";
     req += "User-Agent: taipan-harness/0.1\r\n";
-    req += "Accept: text/event-stream\r\n";
-    req += "Cache-Control: no-cache\r\n";
+    // Non-streaming mode (stream:false): the Cloud.ru / GigaChat gateway rejects
+    // "stream":true + "tools" with HTTP 422 but returns tool_calls fine as one
+    // plain JSON Chat Completion body (Content-Type: application/json). The
+    // Accept header tells the peer which representation we can parse.
+    if (profile.stream) {
+        req += "Accept: text/event-stream\r\n";
+        req += "Cache-Control: no-cache\r\n";
+    } else {
+        req += "Accept: application/json\r\n";
+    }
     req += "Connection: close\r\n";
     if (!api_key.empty()) req += "Authorization: Bearer " + std::string{api_key} + "\r\n";
 
     std::string body = "{\"model\":";
     body += escape_json_string(profile.model);
-    body += ",\"stream\":true";
+    body += ",\"stream\":" + std::string{profile.stream ? "true" : "false"};
     body += ",\"temperature\":" + std::to_string(profile.temperature);
     body += ",\"max_tokens\":" + std::to_string(profile.max_tokens);
     body += ",\"messages\":" + std::string{messages_json};
@@ -582,6 +590,156 @@ inline bool recv_step(int fd, SSL* ssl, SseParser& parser, SseTokenCallback* on_
         else if (take < chunk_size) break;            // chunk data not yet fully on the wire
     }
     return out;
+}
+
+// --- non-streaming (stream:false) plain JSON Chat Completion body -------------
+// The Cloud.ru / GigaChat gateway returns HTTP 422 for "stream":true + "tools"
+// but serves tool_calls fine as a single JSON object (Content-Type:
+// application/json). This walker reuses the config header's reflection-free
+// `detail::scan_object` (flat, string-literal aware) to extract
+// `choices[0].message.{content,reasoning_content|reasoning,tool_calls[*]}`
+// from that one body, and runs the SAME Fail-Fast `arguments` validation the
+// SSE path uses — never a silently truncated tool call. The returned bool is
+// the Fail-Fast tripwire (true => at least one tool call carried invalid JSON).
+[[nodiscard]] inline auto parse_plain_json_chat_completion(std::string_view body) -> std::pair<AssistantMessage, bool>
+{
+    AssistantMessage msg;
+    bool malformed = false;
+    if (body.empty()) return {msg, malformed};
+
+    // Decode a JSON string value (raw text WITH the surrounding quotes) into the
+    // runtime string: `\\` → `\`, `\"` → `"`, `\uXXXX` → UTF-8 code point, and
+    // the common control escapes. This is what the SSE path gets for free from
+    // the codec lexer; the plain-JSON walker has to do it itself, otherwise a
+    // gateway wire body (`"arguments":"{\"cmd\":\"x\"}"`) arrives with literal
+    // backslashes and trips the Fail-Fast gate on perfectly valid tool calls.
+    auto json_string_value = [](std::string_view raw) -> std::string
+    {
+        auto u = detail::unquote(raw);
+        if (u.data() == raw.data()) return {};   // not a JSON string value
+        std::string out;
+        out.reserve(u.size());
+        for (std::size_t i = 0; i < u.size(); ) {
+            char c = u[i];
+            if (c != '\\' || i + 1 >= u.size()) { out += c; ++i; continue; }
+            char n = u[i + 1];
+            switch (n) {
+            case '"':  out += '"'; break;
+            case '\\': out += '\\'; break;
+            case '/':  out += '/'; break;
+            case 'b':  out += '\b'; break;
+            case 'f':  out += '\f'; break;
+            case 'n':  out += '\n'; break;
+            case 'r':  out += '\r'; break;
+            case 't':  out += '\t'; break;
+            case 'u': {
+                auto hex = [&](char h) -> unsigned {
+                    if (h >= '0' && h <= '9') return static_cast<unsigned>(h - '0');
+                    if (h >= 'a' && h <= 'f') return static_cast<unsigned>(h - 'a' + 10);
+                    if (h >= 'A' && h <= 'F') return static_cast<unsigned>(h - 'A' + 10);
+                    return 0xFFFFu;
+                };
+                unsigned cp = 0;
+                bool ok = false;
+                if (i + 6 <= u.size()) {
+                    cp = (hex(u[i + 2]) << 12) | (hex(u[i + 3]) << 8) | (hex(u[i + 4]) << 4) | hex(u[i + 5]);
+                    ok = (cp <= 0x10FFFFu);
+                }
+                if (ok) {
+                    if (cp <= 0x7Fu) out += static_cast<char>(cp);
+                    else if (cp <= 0x7FFu) { out += static_cast<char>(0xC0u | (cp >> 6)); out += static_cast<char>(0x80u | (cp & 0x3Fu)); }
+                    else { out += static_cast<char>(0xE0u | (cp >> 12)); out += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)); out += static_cast<char>(0x80u | (cp & 0x3Fu)); }
+                    i += 6;
+                    continue;
+                }
+                out += c;
+                ++i;
+                continue;
+            }
+            default:   out += n; break;   // unknown escape: keep the escaped char verbatim (lenient)
+            }
+            i += 2;
+        }
+        return out;
+    };
+    auto take_string = [&](std::string_view raw) -> std::string { return json_string_value(raw); };
+    // Raw text of the first object element inside a JSON array value.
+    auto first_array_object = [](std::string_view array_text) -> std::string_view {
+        if (array_text.empty() || array_text.front() != '[') return {};
+        std::size_t i = 0;
+        while (i < array_text.size() && array_text[i] != '{') {
+            if (array_text[i] == ']') return {};
+            ++i;
+        }
+        if (i >= array_text.size() || array_text[i] != '{') return {};
+        auto obj = detail::scan_object(array_text, i);
+        if (obj.pairs.empty()) return {};
+        std::size_t end = i;
+        for (std::size_t k = 0; k + 1 < obj.pairs.size(); k += 2) {
+            const auto& v = obj.pairs[k + 1];
+            end = std::max(end, static_cast<std::size_t>(v.data() - array_text.data() + v.size()));
+        }
+        return array_text.substr(i, end - i);
+    };
+    // Raw text of every object element of a JSON array value, in order.
+    auto array_object_elements = [](std::string_view array_text) -> std::vector<std::string_view> {
+        std::vector<std::string_view> out;
+        if (array_text.empty() || array_text.front() != '[') return out;
+        std::size_t i = 0;
+        while (i < array_text.size()) {
+            while (i < array_text.size() && array_text[i] != '{') {
+                if (array_text[i] == ']') return out;
+                ++i;
+            }
+            if (i >= array_text.size() || array_text[i] != '{') break;
+            auto obj = detail::scan_object(array_text, i);
+            if (obj.pairs.empty()) break;
+            std::size_t end = i;
+            for (std::size_t k = 0; k + 1 < obj.pairs.size(); k += 2) {
+                const auto& v = obj.pairs[k + 1];
+                end = std::max(end, static_cast<std::size_t>(v.data() - array_text.data() + v.size()));
+            }
+            out.emplace_back(array_text.substr(i, end - i));
+            i = end;
+            while (i < array_text.size() && array_text[i] != ',' && array_text[i] != ']') ++i;
+        }
+        return out;
+    };
+
+    const auto top = detail::scan_object(body, 0);
+    if (top.pairs.empty()) return {msg, malformed};
+    const auto choice0 = first_array_object(top["choices"]);
+    if (choice0.empty()) return {msg, malformed};
+    const auto choice_obj = detail::scan_object(choice0, 0);
+    const auto message_raw = choice_obj["message"];
+    if (message_raw.empty() || message_raw.front() != '{') return {msg, malformed};
+    const auto message_obj = detail::scan_object(message_raw, 0);
+    msg.content = take_string(message_obj["content"]);
+    // OpenAI names it reasoning_content; some gateways (incl. GigaChat) send "reasoning".
+    auto reasoning = message_obj["reasoning_content"];
+    if (reasoning.empty()) reasoning = message_obj["reasoning"];
+    msg.reasoning_content = take_string(reasoning);
+
+    for (const auto& tc_text : array_object_elements(message_obj["tool_calls"])) {
+        const auto tc = detail::scan_object(tc_text, 0);
+        ToolCall call;
+        call.id = take_string(tc["id"]);
+        const auto function_raw = tc["function"];
+        if (!function_raw.empty() && function_raw.front() == '{') {
+            const auto fn = detail::scan_object(function_raw, 0);
+            call.name = take_string(fn["name"]);
+            call.arguments_json = take_string(fn["arguments"]);
+        }
+        if (!call.arguments_json.empty() && !SseParser::validate_arguments_json(call.arguments_json)) {
+            call.malformed_json = true;
+            malformed = true;
+            msg.saw_error = true;
+        }
+        msg.tool_calls.push_back(std::move(call));
+    }
+    // A non-streaming body is one complete document: the stream is done.
+    msg.stream_finished = true;
+    return {msg, malformed};
 }
 
 auto chat_messages_json(const std::vector<ChatMessage>& msgs) -> std::string
@@ -786,9 +944,42 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
         }
     }
 
-    // Finalise: remaining wire tail (recv_step already fed the latest body
-    // bytes; end_stream runs the Fail-Fast sweep and fires the terminal
-    // callback exactly once — never duplicated if [DONE] already fired it).
+    // Decide the response flavour once the headers are in: explicit
+    // `stream:false` wins, and so does a peer that answered with
+    // `Content-Type: application/json` instead of `text/event-stream` (a
+    // gateway that ignored the stream flag must never feed the SSE parser).
+    const bool non_stream_reply = [&] {
+        if (!profile.stream) return true;
+        if (!headers_done || header_end == std::string_view::npos || header_end + 4 > wire.size()) return false;
+        std::string_view headers{wire};
+        headers = headers.substr(0, header_end);
+        return ci_contains(headers, "application/json") && !ci_contains(headers, "text/event-stream");
+    }();
+
+    // Non-streaming body: one plain JSON Chat Completion object. Decode a
+    // chunked body first (RFC 9112 §6.1 — the same decoder the 4xx path uses),
+    // walk `choices[0].message` for content / reasoning / tool_calls, run the
+    // Fail-Fast sweep over every tool call's `arguments`, and deliver exactly
+    // ONE terminal `on_token` callback (finished=true) — parity with the SSE
+    // [DONE] path, minus the per-delta stream (there is no delta stream).
+    if (non_stream_reply && http_status == 200 && headers_done && header_end + 4 <= wire.size()) {
+        std::string_view body{wire};
+        body.remove_prefix(header_end + 4);
+        std::string decoded;
+        if (headers_are_chunked({wire.data(), header_end})) decoded = decode_chunked_body(body);
+        std::string_view source = decoded.empty() ? body : std::string_view{decoded};
+        auto [parsed, malformed] = parse_plain_json_chat_completion(source);
+        result.http_status = http_status;
+        result.assistant = std::move(parsed);
+        result.tool_calls_malformed = malformed;
+        if (on_token) on_token({}, true);
+        return result;
+    }
+
+    // Finalise (streaming SSE path): remaining wire tail (recv_step already
+    // fed the latest body bytes; end_stream runs the Fail-Fast sweep and
+    // fires the terminal callback exactly once — never duplicated if [DONE]
+    // already fired it).
     parser.end_stream(on_token ? &on_token : nullptr);
 
     result.http_status = http_status;

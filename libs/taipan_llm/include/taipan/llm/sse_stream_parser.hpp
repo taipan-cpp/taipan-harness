@@ -101,6 +101,12 @@ class SseParser {
     // True when a `data: [DONE]` event was observed.
     [[nodiscard]] auto saw_done() const noexcept -> bool { return saw_done_; }
 
+    // Fail-Fast validation of one tool-call `arguments` buffer: must lex as
+    // exactly one complete JSON value with nothing left over. Public so the
+    // non-streaming JSON body path in llm_client.cpp can reuse the same gate
+    // the SSE sweep applies (one rule, two transports).
+    [[nodiscard]] static auto validate_arguments_json(std::string_view text) noexcept -> bool;
+
     // Reset to a fresh parser (keeps the allocation).
     void reset() noexcept;
 
@@ -123,10 +129,6 @@ class SseParser {
 
     // Append `fragment` to the tool call at `index` (creating it if missing).
     void ensure_tool_call(std::size_t index) noexcept;
-
-    // Fail-Fast validation of one arguments_json buffer: must lex as exactly
-    // one complete JSON value with nothing left over.
-    static auto validate_arguments_json(std::string_view text) noexcept -> bool;
 
   private:
     std::string buf_;                     // unprocessed SSE bytes (lines glued here)
