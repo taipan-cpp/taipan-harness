@@ -55,6 +55,101 @@ namespace {
 constexpr std::size_t kMaxCapture = 32UL << 10;  // 32 KiB per channel, in memory
 constexpr std::size_t kMaxFileBytes = 1UL << 20;  // 1 MiB — never a giant log
 
+// --- JSON unicode-escape decoding ---------------------------------------------
+// Cloud models (GigaChat included) serialize `<`, `>`, `&` and Cyrillic as
+// `\uXXXX` inside `tool_calls` arguments. taipan::codec::json_lex keeps `\u`
+// escapes verbatim, so builtin tools write literal `u003c` to disk. This pass
+// runs over the *raw* arguments JSON text before lexing and decodes every real
+// `\uXXXX` escape (surrogate pairs `\uD800..\uDBFF` + `\uDC00..\uDFFF` become
+// one UTF-8 code point; lone surrogates become U+FFFD). Plain escapes
+// (`\\`, `\"`, `\n`, ...) are left untouched for json_lex below. A `\\` before
+// `u` is an escaped backslash and is preserved verbatim (`\\u003c` stays the
+// four characters `\u003c`).
+[[nodiscard]] inline auto json_hex_digit(char c) noexcept -> int
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+inline void json_append_utf8(char32_t cp, std::string& out)
+{
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+    if (cp <= 0x7F) {
+        out += static_cast<char>(cp);
+    } else if (cp <= 0x7FF) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp <= 0xFFFF) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+[[nodiscard]] inline auto json_decode_unicode_escapes(std::string_view raw) -> std::string
+{
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size();) {
+        const char c = raw[i];
+        if (c != '\\' || i + 1 >= raw.size()) {
+            out += c;
+            ++i;
+            continue;
+        }
+        const char n = raw[i + 1];
+        if (n != 'u') {           // escaped backslash / quote / slash / ... keep for json_lex
+            out += '\\';
+            out += n;
+            i += 2;
+            continue;
+        }
+        if (i + 6 > raw.size()) {  // not enough source for u + 4 hex digits
+            out += '\\';
+            out += 'u';
+            i += 2;
+            continue;
+        }
+        char32_t cp = 0;
+        bool ok = true;
+        for (int h = 0; h < 4; ++h) {
+            const int d = json_hex_digit(raw[i + 2 + h]);
+            if (d < 0) { ok = false; break; }
+            cp = (cp << 4) | static_cast<char32_t>(d);
+        }
+        if (!ok) {
+            out += '\\';
+            out += 'u';
+            i += 2;
+            continue;
+        }
+        std::size_t j = i + 6;
+        if (cp >= 0xD800 && cp <= 0xDBFF && j + 6 <= raw.size() && raw[j] == '\\' && raw[j + 1] == 'u') {
+            char32_t lo = 0;
+            bool lok = true;
+            for (int h = 0; h < 4; ++h) {
+                const int d = json_hex_digit(raw[j + 2 + h]);
+                if (d < 0) { lok = false; break; }
+                lo = (lo << 4) | static_cast<char32_t>(d);
+            }
+            if (lok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                j += 6;
+            }
+        }
+        json_append_utf8(cp, out);
+        i = j;
+    }
+    return out;
+}
+
 // Single-chunk source for json_lex (the lexer coroutine is resumed through its
 // Generator iterator exactly once — no template proxy around the coroutine
 // call, AGENTS.md §4).
@@ -66,7 +161,9 @@ constexpr std::size_t kMaxFileBytes = 1UL << 20;  // 1 MiB — never a giant log
 template <typename Args>
 [[nodiscard]] inline auto parse_args(std::string_view arguments_json) -> std::expected<Args, std::string>
 {
-    std::string text{arguments_json.empty() ? "{}" : arguments_json};
+    // Decode JSON `\uXXXX` escapes (incl. UTF-16 surrogate pairs) that cloud
+    // models emit for `<`, `>`, `&`, Cyrillic — before the lexer sees the text.
+    std::string text = json_decode_unicode_escapes(arguments_json.empty() ? "{}" : arguments_json);
     auto chunks = json_line_source(std::move(text));
     auto lexed = json_lex(chunks);
     event_stream es{lexed};
@@ -373,6 +470,9 @@ struct run_command_result {
                          (run->timed_out ? "true" : "false") + "\n";
     if (run->truncated) result += "[truncated]\n";
     result += "stdout=" + run->stdout_text + "\nstderr=" + run->stderr_text;
+    // Surface a non-zero exit code as a tool error so AgentLoop / WatchdogEngine
+    // see the failure (e.g. g++ compile errors) immediately instead of "ok".
+    if (run->exit_code != 0) return std::unexpected(result);
     return result;
 }
 

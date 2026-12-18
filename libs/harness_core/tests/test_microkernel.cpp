@@ -241,8 +241,10 @@ TEST_F(MicrokernelTest, run_command_fast_and_timeout_kill)
     const auto start = std::chrono::steady_clock::now();
     auto hung = reg.call("run_command", R"({"command":"sleep 30","timeout_ms":100})");
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    ASSERT_TRUE(hung);
-    EXPECT_NE(hung->find("timed_out=true"), std::string::npos);
+    // kill(-pgid, SIGKILL) ⇒ non-zero exit code ⇒ tool error (std::unexpected)
+    ASSERT_FALSE(hung) << "expected tool error after SIGKILL, got: " << hung.value_or("");
+    EXPECT_NE(hung.error().find("timed_out=true"), std::string::npos);
+    EXPECT_NE(hung.error().find("exit_code=137"), std::string::npos);
     EXPECT_LT(elapsed.count(), 2000) << "kill(-pgid, SIGKILL) must not wait for sleep 30";
 }
 
@@ -263,6 +265,61 @@ TEST_F(MicrokernelTest, run_command_truncates_output_above_32KiB_in_memory)
     const std::size_t stderr_pos = big->find("\nstderr=", payload_start);
     const std::size_t payload_len = (stderr_pos == std::string::npos) ? big->size() - payload_start : stderr_pos - payload_start;
     EXPECT_LE(payload_len, 32768) << "captured output must be truncated to 32 KiB in memory";
+}
+
+TEST_F(MicrokernelTest, write_file_decodes_json_unicode_escapes_to_disk)
+{
+    auto [ctx, raw] = mount_tools();
+    ToolExecutorRegistry& reg = raw->registry();
+
+    // Cloud models emit `\u003c`/`\u003e`/`\u0026` and Cyrillic as `\uXXXX`.
+    auto written = reg.call("write_file",
+                            R"({"path":"unicode.cpp","content":"#include \u003ciostream\u003e\nint main() { std::cout \u003c\u003c \"Hi\"; }"})");
+    ASSERT_TRUE(written) << written.error();
+
+    auto back = reg.call("read_file", R"({"path":"unicode.cpp"})");
+    ASSERT_TRUE(back) << back.error();
+    EXPECT_EQ(*back, "#include <iostream>\nint main() { std::cout << \"Hi\"; }");
+
+    auto cyr = reg.call("write_file",
+                        R"({"path":"cyr.txt","content":"\u041f\u0440\u0438\u0432\u0435\u0442"})");
+    ASSERT_TRUE(cyr) << cyr.error();
+    auto cyr_back = reg.call("read_file", R"({"path":"cyr.txt"})");
+    ASSERT_TRUE(cyr_back) << cyr_back.error();
+    EXPECT_EQ(*cyr_back, "Привет");
+}
+
+TEST_F(MicrokernelTest, multi_edit_decodes_json_unicode_escapes_in_edits)
+{
+    auto [ctx, raw] = mount_tools();
+    ToolExecutorRegistry& reg = raw->registry();
+
+    auto written = reg.call("write_file", R"({"path":"m.txt","content":"line one\nline two\nline three\n"})");
+    ASSERT_TRUE(written) << written.error();
+
+    auto ok = reg.call("multi_edit",
+                       R"({"path":"m.txt","edits":"[{\"old_string\":\"line two\",\"new_string\":\"\u043f\u0440\u0438\u0432\u0435\u0442\"}]"})");
+    ASSERT_TRUE(ok) << ok.error();
+
+    auto back = reg.call("read_file", R"({"path":"m.txt"})");
+    ASSERT_TRUE(back) << back.error();
+    EXPECT_EQ(*back, "line one\nпривет\nline three");
+}
+
+TEST_F(MicrokernelTest, run_command_nonzero_exit_code_is_error)
+{
+    auto [ctx, raw] = mount_tools();
+    ToolExecutorRegistry& reg = raw->registry();
+
+    auto res = reg.call("run_command", R"({"command":"bash -c 'exit 1'","timeout_ms":5000})");
+    ASSERT_FALSE(res) << "non-zero exit must surface as std::unexpected, got: " << *res;
+    EXPECT_NE(res.error().find("exit_code=1"), std::string::npos);
+    EXPECT_NE(res.error().find("timed_out=false"), std::string::npos);
+
+    // zero exit stays success
+    auto ok = reg.call("run_command", R"({"command":"bash -c 'exit 0'","timeout_ms":5000})");
+    ASSERT_TRUE(ok) << ok.error();
+    EXPECT_NE(ok->find("exit_code=0"), std::string::npos);
 }
 
 } // namespace
