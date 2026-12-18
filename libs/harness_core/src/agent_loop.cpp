@@ -274,10 +274,16 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
         }
 
         for (const auto& tc : res.assistant.tool_calls) {
+            // A tool call without an id cannot be correlated by the gateway
+            // (a bare `"tool_call_id":""` is a 422 on strict OpenAI / GigaChat
+            // converters); Fail-Fast already flagged it — skip the tool turn.
+            if (tc.id.empty()) continue;
             auto r = tools_.call(tc.name, tc.arguments_json);
             // GigaChat / Cloud.ru 422 compliance: the "tool" message content
-            // must be a valid JSON object ({"result":...} / {"error":...}),
-            // not a bare string (the gateway parses the content value).
+            // must be a valid JSON object string ({"result":...} / {"error":...}),
+            // never a bare string and never the JSON null literal — the gateway
+            // parses the content value on the second step of a multi-turn
+            // tool conversation ("converting tool message: function not found").
             std::string tool_content;
             if (!r) {
                 record_step(r.error());
@@ -286,6 +292,9 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
                 record_step("");
                 tool_content = "{\"result\":" + taipan::llm::escape_json_string(r.value()) + "}";
             }
+            // Both correlation fields ride on the tool role: "tool_call_id"
+            // (OpenAI chat completions) and "name" (GigaChat / Cloud.ru
+            // function name). Empty values are never serialized (422 risk).
             history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = std::move(tool_content),
                                                         .tool_call_id = tc.id, .name = tc.name});
             // An alert may have fired during record_step (synchronous bus):

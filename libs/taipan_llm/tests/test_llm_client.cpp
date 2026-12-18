@@ -562,6 +562,39 @@ TEST(LlmClientIntegration, FailFastOnWireAndSocks5OutOfScope)
     EXPECT_NE(socks_res.error_text.find("SOCKS5"), std::string::npos);
 }
 
+TEST(LlmClient, ChatMessagesJsonGigaChatMultiTurnToolShape)
+{
+    // The exact four-message shape of the SECOND step of a tool conversation
+    // (system + user + assistant carrying tool_calls + tool result) — the turn
+    // that used to earn HTTP 422 from the GigaChat / Cloud.ru converter.
+    // Contract pinned here so any serialization drift is caught offline:
+    //   * assistant empty text with tool_calls => `"content":null` (never `""`);
+    //   * tool result content is a JSON-object string, never the null literal;
+    //   * correlation fields `tool_call_id` + `name` (GigaChat function name)
+    //     ride on the tool role and are omitted when empty (a bare
+    //     `"tool_call_id":""` / `"name":""` is a strict-gateway 422);
+    //   * `arguments` inside tool_calls stays a JSON string (OpenAI canon).
+    const std::vector<ChatMessage> msgs = {
+        {.role = "system", .content = "You are a coding agent."},
+        {.role = "user", .content = "ping"},
+        {.role = "assistant", .content = "", .tool_calls_json = R"([{"id":"call_1","type":"function","function":{"name":"echo_tool","arguments":"{}"}}])"},
+        {.role = "tool", .content = R"({"result":"echo: ok"})", .tool_call_id = "call_1", .name = "echo_tool"},
+    };
+    const auto json = chat_messages_json(msgs);
+    EXPECT_NE(json.find(R"({"role":"system","content":"You are a coding agent."})"), std::string::npos) << json;
+    EXPECT_NE(json.find(R"({"role":"user","content":"ping"})"), std::string::npos) << json;
+    EXPECT_NE(json.find(R"({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"echo_tool","arguments":"{}"}}]})"), std::string::npos)
+        << json;
+    EXPECT_NE(json.find(R"({"role":"tool","content":"{\"result\":\"echo: ok\"}","tool_call_id":"call_1","name":"echo_tool"})"), std::string::npos)
+        << json;
+    // No empty-value noise anywhere in the serialized array.
+    EXPECT_EQ(json.find(R"("tool_call_id":"")"), std::string::npos) << json;
+    EXPECT_EQ(json.find(R"("name":"")"), std::string::npos) << json;
+    EXPECT_EQ(json.find(R"("content":""")"), std::string::npos) << json;
+    // The tool result content must never be the JSON null literal.
+    EXPECT_EQ(json.find(R"("role":"tool","content":null")"), std::string::npos) << json;
+}
+
 // --- 4. CONNECT tunnel handshake (https base_url through an http proxy) -------
 // Minimal raw TCP acceptor replying "HTTP/1.1 200 Connection established";
 // exercises the dial() CONNECT branch (proxy side bound on port 0).

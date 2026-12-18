@@ -598,15 +598,26 @@ auto chat_messages_json(const std::vector<ChatMessage>& msgs) -> std::string
         // `"tool_calls":[...]` combination; an assistant message that carries
         // tool_calls serializes its empty text as JSON null (RFC 9112 §5.2
         // chat completions shape: `"content":null,"tool_calls":[...]`).
+        // A "tool" result is always a JSON-object string ({"result":...} /
+        // {"error":...}) produced by AgentLoop — never the JSON null literal,
+        // which the Cloud.ru / GigaChat gateway converts with 422
+        // ("converting tool message: function not found") on the second step.
         if (m.role == "assistant" && m.content.empty() && !m.tool_calls_json.empty()) out += "null";
+        else if (m.role == "tool" && m.content.empty()) out += "\"\"";
         else out += escape_json_string(m.content);
-        if (!m.tool_call_id.empty()) {
-            out += ",\"tool_call_id\":";
-            out += escape_json_string(m.tool_call_id);
-        }
+        // OpenAI Function Calling order: tool_calls (assistant) / tool_call_id
+        // (tool) come right after content; "name" is the GigaChat / Cloud.ru
+        // function-name field on the tool role. Empty optional fields are
+        // omitted entirely: a bare `"tool_call_id":""` / `"name":""` is what
+        // strict gateways reject with 422 ("missing tool_call_id" / "function
+        // not found") on the tool-result turn.
         if (!m.tool_calls_json.empty()) {
             out += ",\"tool_calls\":";
             out += m.tool_calls_json;
+        }
+        if (!m.tool_call_id.empty()) {
+            out += ",\"tool_call_id\":";
+            out += escape_json_string(m.tool_call_id);
         }
         if (!m.name.empty()) {
             out += ",\"name\":";
