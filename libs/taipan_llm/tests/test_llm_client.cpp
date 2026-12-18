@@ -434,6 +434,31 @@ TEST(LlmClient, ChatMessagesJsonSerializesToolCallIdAndToolCalls)
     EXPECT_NE(json.find("\"role\":\"assistant\""), std::string::npos);
 }
 
+TEST(LlmClient, ChatMessagesJsonEmptyAssistantContentIsNullWithToolCalls)
+{
+    // OpenAI / GigaChat converters reject 422 the `"content":""` +
+    // `"tool_calls":[...]` combination: an assistant message whose text is
+    // empty but which carries tool_calls MUST serialize `"content":null`.
+    const std::vector<ChatMessage> msgs = {
+        {.role = "assistant", .content = "", .tool_calls_json = R"([{"id":"call_9","type":"function","function":{"name":"echo","arguments":"{}"}}])"},
+    };
+    const auto json = chat_messages_json(msgs);
+    EXPECT_NE(json.find("\"role\":\"assistant\""), std::string::npos) << json;
+    EXPECT_NE(json.find("\"content\":null"), std::string::npos) << json;
+    EXPECT_EQ(json.find("\"content\":\"\""), std::string::npos) << json;
+    EXPECT_NE(json.find("\"tool_calls\":[{\"id\":\"call_9\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]"), std::string::npos) << json;
+
+    // Non-empty assistant content and tool messages keep the JSON string.
+    const std::vector<ChatMessage> with_text = {
+        {.role = "assistant", .content = "calling", .tool_calls_json = R"([{"id":"call_9","type":"function","function":{"name":"echo","arguments":"{}"}}])"},
+        {.role = "tool", .content = R"({"result":"ok"})", .tool_call_id = "call_9", .name = "echo"},
+    };
+    const auto json2 = chat_messages_json(with_text);
+    EXPECT_NE(json2.find("\"content\":\"calling\""), std::string::npos) << json2;
+    EXPECT_NE(json2.find("\"content\":\"{\\\"result\\\":\\\"ok\\\"}\""), std::string::npos) << json2;
+    EXPECT_EQ(json2.find("\"content\":null"), std::string::npos) << json2;
+}
+
 TEST(LlmClientIntegration, DirectMockServerStreamingToolCalls)
 {
     const std::string sse = openai_sse({
@@ -996,4 +1021,117 @@ TEST(LlmClientIntegration, HttpsMockServer422ChunkedBodyReachesErrorText)
     // taken: the real server message surfaces, not the "7"/"0" chunk sizes.
     EXPECT_NE(res.error_text.find("validation failed"), std::string::npos) << res.error_text;
     EXPECT_EQ(res.error_text.find("0\r\n\r\n"), std::string::npos) << res.error_text;
+}
+
+// Raw one-shot TCP mock that splits a chunked 422 body across TWO separate
+// send() calls: the first write carries the status line + the JSON chunks
+// (deliberately ending mid-chunk, without the closing CRLF of the last
+// data chunk), the second write — after a 1.2 s pause that is LONGER than
+// the client's 600 ms shared budget — carries the missing CRLF plus the
+// `0\r\n\r\n` terminator, exactly the Cloud.ru / GigaChat gateway shape
+// that used to surface the raw "0" instead of the decoded error JSON.
+
+[[nodiscard]] static auto make_raw_chunked_422_twosend_server(const std::string& body, std::uint16_t& port, std::uint64_t gap_us = 1'200'000) -> std::thread
+{
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) throw std::runtime_error("raw chunked 422 mock: socket() failed");
+    const int on = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    if (::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(listen_fd);
+        throw std::runtime_error("raw chunked 422 mock: bind() failed");
+    }
+    socklen_t addr_len = sizeof(addr);
+    ::getsockname(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), &addr_len);
+    port = ::ntohs(addr.sin_port);
+    if (::listen(listen_fd, 4) < 0) {
+        ::close(listen_fd);
+        throw std::runtime_error("raw chunked 422 mock: listen() failed");
+    }
+
+    return std::thread{[listen_fd, body, gap_us] {
+        struct ListenGuard { int fd; ~ListenGuard() noexcept { ::close(fd); } } lg{listen_fd};
+        struct sockaddr_in c {};
+        socklen_t clen = sizeof(c);
+        const int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&c), &clen, SOCK_CLOEXEC);
+        if (cfd < 0) return;
+        struct ConnGuard { int fd; ~ConnGuard() noexcept { ::close(fd); } } cg{cfd};
+        char buf[4096];
+        std::string req;
+        struct timeval tv {};
+        tv.tv_sec = 3; tv.tv_usec = 0;
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        for (;;) {
+            const int n = ::recv(cfd, buf, sizeof(buf), 0);
+            if (n <= 0) return;
+            req.append(buf, static_cast<std::size_t>(n));
+            if (req.find("\r\n\r\n") != std::string::npos) break;
+        }
+        // chunked framing: 7-byte chunks + the `0\r\n\r\n` terminator
+        std::string chunks;
+        for (std::size_t off = 0; off < body.size(); ) {
+            const auto n = std::min<std::size_t>(body.size() - off, 7);
+            chunks += std::to_string(n) + "\r\n" + body.substr(off, n) + "\r\n";
+            off += n;
+        }
+        chunks += "0\r\n\r\n";
+        // Split the wire so the terminator (and the last chunk's closing
+        // CRLF) ride a SECOND send() 1.2 s after the first — the client's
+        // 600 ms shared budget is already spent between the two writes.
+        const std::string head = "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                 "Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+        const std::string wire = head + chunks;
+        const std::size_t split_at = wire.size() - 10;   // cut inside the last chunk's tail/CRLF
+        const std::string send1 = wire.substr(0, split_at);
+        const std::string send2 = wire.substr(split_at);
+        struct timeval stv {};
+        stv.tv_sec = 5; stv.tv_usec = 0;
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+        send_all(cfd, send1);
+        ::usleep(static_cast<useconds_t>(gap_us));       // lands AFTER the budget
+        send_all(cfd, send2);
+        ::usleep(50'000);
+    }};
+}
+
+TEST(LlmClientIntegration, Http422ChunkedBodyTwoSendsReachesErrorText)
+{
+    // Cloud.ru / GigaChat shape: the 422 body is `Transfer-Encoding: chunked`
+    // and the gateway writes the JSON chunks in one send() and the trailing
+    // `0\r\n\r\n` terminator in a SECOND send() 300 ms later — LONGER than the
+    // client's 100 ms shared budget. The pre-fix loop broke on the first
+    // epoll_wait timeout and decoded a truncated body (the raw "0" surfaced
+    // in error_text); the fix keeps draining the error body until the
+    // terminator lands.
+    const std::string body = R"({"error":{"message":"validation failed: content must be object","type":"invalid_request"}})";
+    std::uint16_t port = 0;
+    auto worker = make_raw_chunked_422_twosend_server(body, port, 300'000 /* gap us */);
+    ASSERT_NE(port, 0);
+
+    taipan::llm::ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(port) + "/v1/chat/completions";
+    prof.model = "mock-1";
+    prof.timeout_ms = 100;          // shared budget is SHORTER than the 300 ms gap
+    prof.temperature = 0;
+    prof.max_tokens = 4;
+
+    taipan::llm::LlmClient client;
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+    if (worker.joinable()) worker.join();
+
+    EXPECT_EQ(res.http_status, 422);
+    EXPECT_NE(res.error_text.find("HTTP 422"), std::string::npos) << res.error_text;
+    // The full decoded JSON error message must reach error_text — a lost last
+    // chunk used to truncate `invalid_request`, and with an unread zero
+    // chunk the raw "0" surfaced instead of any JSON at all.
+    EXPECT_NE(res.error_text.find(body), std::string::npos) << res.error_text;
+    EXPECT_NE(res.error_text.find("invalid_request"), std::string::npos) << res.error_text;
+    EXPECT_NE(res.error_text.find("response body:"), std::string::npos) << res.error_text;
+    EXPECT_EQ(res.error_text.find("0\r\n\r\n"), std::string::npos) << res.error_text;
+    EXPECT_EQ(res.error_text.find("7\r\n"), std::string::npos) << res.error_text;
 }

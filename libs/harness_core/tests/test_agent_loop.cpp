@@ -597,9 +597,12 @@ TEST(AgentLoop, PostStreamSendsToolsArrayToolChoiceAndToolCallId)
     // tool_calls array even though its content is empty (the first turn's
     // worker reply carried only a tool_call, no content): without it cloud
     // providers (GigaChat / Cloud.ru) answer "converting tool message: function
-    // not found" on the second step.
+    // not found" on the second step. OpenAI / GigaChat converters reject 422
+    // the `"content":""` + `"tool_calls"` combination, so the empty text
+    // serializes as JSON null (RFC chat-completions shape).
     EXPECT_NE(captured[1].find("\"role\":\"assistant\""), std::string::npos) << captured[1];
-    EXPECT_NE(captured[1].find("\"content\":\"\""), std::string::npos) << captured[1];
+    EXPECT_NE(captured[1].find("\"content\":null"), std::string::npos) << captured[1];
+    EXPECT_EQ(captured[1].find("\"content\":\"\""), std::string::npos) << captured[1];
     EXPECT_NE(captured[1].find("\"tool_calls\":["), std::string::npos) << captured[1];
     EXPECT_NE(captured[1].find("\"name\":\"echo_tool\""), std::string::npos) << captured[1];
     // The tool result message must carry both tool_call_id and the function name.

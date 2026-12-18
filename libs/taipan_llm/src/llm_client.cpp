@@ -513,12 +513,50 @@ inline bool recv_step(int fd, SSL* ssl, SseParser& parser, SseTokenCallback* on_
     return false;
 }
 
+[[nodiscard]] inline auto content_length_from_headers(std::string_view headers) noexcept -> std::size_t
+{
+    std::size_t i = 0;
+    while (i < headers.size()) {
+        auto nl = headers.find("\r\n", i);
+        auto line = (nl == std::string_view::npos) ? headers.substr(i) : headers.substr(i, nl - i);
+        if (ci_starts_with(line, "content-length:") || ci_starts_with(line, "Content-Length:")) {
+            auto digits = line.substr(line.find(':') + 1);
+            while (!digits.empty() && (digits.front() == ' ' || digits.front() == '\t')) digits.remove_prefix(1);
+            std::size_t len = 0;
+            if (std::from_chars(digits.data(), digits.data() + digits.size(), len).ec == std::errc{}) return len;
+        }
+        if (nl == std::string_view::npos) break;
+        i = nl + 2;
+    }
+    return std::string_view::npos;
+}
+
+// True once the response body on the wire is complete: chunked transfer
+// coding has reached its `0\r\n\r\n` terminator, a Content-Length body has
+// received at least that many bytes, or no body was expected at all. Keeps
+// the HTTP >= 400 read loop from breaking on the first epoll_wait timeout
+// while a gateway's trailing `0\r\n\r\n` send is still in flight (the exact
+// Cloud.ru / GigaChat 422 shape: JSON chunks in one write, terminator in a
+// second write that lands after the shared request budget elapsed).
+[[nodiscard]] inline auto body_complete_on_wire(std::string_view wire, std::size_t header_end, bool headers_done) noexcept -> bool
+{
+    if (!headers_done || header_end == std::string_view::npos || header_end + 4 > wire.size()) return false;
+    std::string_view body{wire};
+    body.remove_prefix(header_end + 4);
+    if (body.empty()) return false;               // body not started yet — keep reading
+    if (headers_are_chunked(wire.substr(0, header_end))) return wire.find("0\r\n\r\n", header_end + 4) != std::string_view::npos;
+    const auto cl = content_length_from_headers(wire.substr(0, header_end));
+    if (cl != std::string_view::npos) return body.size() >= cl;
+    return false;                                 // unframed body: completion only known at EOF
+}
+
 [[nodiscard]] inline auto decode_chunked_body(std::string_view body) -> std::string
 {
     std::string out;
     out.reserve(body.size());
     std::size_t i = 0;
     while (i < body.size()) {
+        while (i < body.size() && (body[i] == '\r' || body[i] == '\n')) ++i;
         auto crlf = body.find("\r\n", i);
         if (crlf == std::string_view::npos) break;
         std::string_view line = body.substr(i, crlf - i);
@@ -529,14 +567,19 @@ inline bool recv_step(int fd, SSL* ssl, SseParser& parser, SseTokenCallback* on_
         if (ec != std::errc{} || ptr != line.data() + line.size()) break;
         i = crlf + 2;
         if (chunk_size == 0) {
+            // Zero-length chunk: consume its trailing CRLF if present and any
+            // trailing trailer block up to the final CRLF; the JSON payload is
+            // already complete in `out` either way (tolerant of a gateway that
+            // writes `0\r\n\r\n` as its own send after the data chunks).
             if (i + 2 <= body.size() && body.substr(i, 2) == "\r\n") i += 2;
             break;
         }
-        if (i + chunk_size + 2 > body.size()) break; // truncated chunk
-        out.append(body.data() + i, chunk_size);
-        i += chunk_size;
-        if (i + 2 > body.size() || body.substr(i, 2) != "\r\n") break;
-        i += 2;
+        const std::size_t avail = body.size() - i;
+        const std::size_t take = std::min(chunk_size, avail);
+        out.append(body.data() + i, take);            // truncated tail: keep the bytes we got
+        i += take;
+        if (take == chunk_size && i + 2 <= body.size() && body.substr(i, 2) == "\r\n") i += 2;
+        else if (take < chunk_size) break;            // chunk data not yet fully on the wire
     }
     return out;
 }
@@ -551,7 +594,12 @@ auto chat_messages_json(const std::vector<ChatMessage>& msgs) -> std::string
         out += "{\"role\":";
         out += escape_json_string(m.role);
         out += ",\"content\":";
-        out += escape_json_string(m.content);
+        // OpenAI / GigaChat converters reject 422 the `"content":""` +
+        // `"tool_calls":[...]` combination; an assistant message that carries
+        // tool_calls serializes its empty text as JSON null (RFC 9112 §5.2
+        // chat completions shape: `"content":null,"tool_calls":[...]`).
+        if (m.role == "assistant" && m.content.empty() && !m.tool_calls_json.empty()) out += "null";
+        else out += escape_json_string(m.content);
         if (!m.tool_call_id.empty()) {
             out += ",\"tool_call_id\":";
             out += escape_json_string(m.tool_call_id);
@@ -697,10 +745,34 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
         const int rem = std::max(1, budget_ms - spent);
         const int r = ::epoll_wait(ep, &ev, 1, rem);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;                      // budget exhausted — stop, keep what arrived
+        if (r == 0) {
+            // A timeout alone is NOT a reason to stop while the body is still
+            // incomplete (Cloud.ru / GigaChat write the chunked `0\r\n\r\n`
+            // terminator in a separate send that can land after the shared
+            // connect+request budget elapsed — breaking here is what used to
+            // surface the raw "0" instead of the decoded JSON error).
+            if (body_complete_on_wire(wire, header_end, headers_done) || spent >= budget_ms) break;
+            spent += rem;
+            continue;
+        }
         if (!recv_step(sock.get(), tls.get(), parser, on_token ? &on_token : nullptr, wire, http_status, header_end, headers_done, body_fed, spent, budget_ms)) break;
-        // Only charge the loop when epoll woke with no new bytes (spurious).
-        if (r == 0) spent += rem;
+    }
+
+    // Error bodies (HTTP >= 400) are diagnostics, not stream payload: if the
+    // peer sent the first chunks but not yet the chunked terminator / full
+    // Content-Length body, grant the read path a bounded extra drain window
+    // (up to 2 s, still timeout-bounded — INTENTS.md §2.2) instead of
+    // returning "0" as the whole error text.
+    if (http_status >= 400 && !body_complete_on_wire(wire, header_end, headers_done) && spent >= budget_ms) {
+        constexpr int k_error_body_drain_ms = 2000;
+        int drain_spent = 0;
+        while (drain_spent < k_error_body_drain_ms && !body_complete_on_wire(wire, header_end, headers_done)) {
+            const int drem = std::max(1, k_error_body_drain_ms - drain_spent);
+            const int r = ::epoll_wait(ep, &ev, 1, drem);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { drain_spent += drem; continue; }
+            if (!recv_step(sock.get(), tls.get(), parser, on_token ? &on_token : nullptr, wire, http_status, header_end, headers_done, body_fed, drain_spent, k_error_body_drain_ms)) break;
+        }
     }
 
     // Finalise: remaining wire tail (recv_step already fed the latest body
@@ -714,9 +786,10 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
     if (http_status != 0 && http_status != 200 && result.error_text.empty()) {
         result.error_text = "HTTP " + std::to_string(http_status);
     }
-    // On HTTP error statuses the first ~200 body bytes (control characters
+    // On HTTP error statuses the first ~300 body bytes (control characters
     // stripped) are appended to the error text so API diagnostics (e.g. the
-    // cause of a `400 Bad Request`) are visible without a wire trace.
+    // cause of a `400 Bad Request` / `422 Unprocessable Entity`) are visible
+    // without a wire trace.
     // A chunked `Transfer-Encoding` body is decoded first (RFC 9112 §6.1)
     // so the real server message surfaces instead of chunk-size lines.
     if (http_status >= 400 && headers_done && header_end + 4 < wire.size()) {
@@ -728,11 +801,11 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
         }
         std::string_view source = decoded.empty() ? body : std::string_view{decoded};
         std::string snippet;
-        snippet.reserve(std::min(source.size(), std::size_t{200}));
+        snippet.reserve(std::min(source.size(), std::size_t{300}));
         for (char c : source) {
             if (static_cast<unsigned char>(c) < 0x20) continue;
             snippet.push_back(c);
-            if (snippet.size() >= 200) break;
+            if (snippet.size() >= 300) break;
         }
         if (!snippet.empty()) {
             if (!result.error_text.empty()) result.error_text += " | ";
