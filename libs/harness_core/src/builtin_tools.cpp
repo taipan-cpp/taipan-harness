@@ -328,6 +328,9 @@ struct run_command_result {
     const auto target = std::filesystem::path{self->workspace_root()} / std::string{args->path};
     if (!inside_workspace(target, self->workspace_root()))
         return std::unexpected("multi_edit: path escapes workspace root: " + args->path);
+    auto edits = parse_args<std::vector<edit_spec>>(args->edits);
+    if (!edits) return std::unexpected("multi_edit: invalid edits JSON: " + edits.error());
+    if (edits->empty()) return std::unexpected("multi_edit: edits array is empty");
     std::string text;
     {
         std::ifstream in(target, std::ios::binary);
@@ -335,7 +338,7 @@ struct run_command_result {
         text.assign(std::istreambuf_iterator<char>{in}, {});
     }
     std::size_t applied = 0;
-    for (const auto& edit : args->edits) {
+    for (const auto& edit : *edits) {
         if (edit.old_string.empty()) return std::unexpected("multi_edit: empty old_string");
         std::size_t count = 0, pos = 0;
         while ((pos = text.find(edit.old_string, pos)) != std::string::npos) {
@@ -390,7 +393,7 @@ void BuiltinToolsPlugin::on_mount(Context& ctx)
     registry_.add_tool("write_file", [this](std::string_view args_json) { return tool_write_file(this, args_json); },
                        R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})");
     registry_.add_tool("multi_edit", [this](std::string_view args_json) { return tool_multi_edit(this, args_json); },
-                       R"({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["old_string","new_string"]}}},"required":["path","edits"]})");
+                       R"({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"string"}},"required":["path","edits"]})");
     registry_.add_tool("run_command", [this](std::string_view args_json) { return tool_run_command(this, args_json); },
                        R"({"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]})");
     ctx.registry().provide<ToolExecutorRegistry>(&registry_);

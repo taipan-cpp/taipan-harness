@@ -183,7 +183,7 @@ TEST_F(MicrokernelTest, multi_edit_success_and_ambiguous_match_error)
     ASSERT_TRUE(written) << written.error();
 
     auto ok = reg.call("multi_edit",
-                       R"({"path":"edit.txt","edits":[{"old_string":"line two","new_string":"line dos"}]})");
+                       R"({"path":"edit.txt","edits":"[{\"old_string\":\"line two\",\"new_string\":\"line dos\"}]"})");
     ASSERT_TRUE(ok);
     EXPECT_NE(ok->find("applied 1 edits"), std::string::npos);
 
@@ -192,12 +192,12 @@ TEST_F(MicrokernelTest, multi_edit_success_and_ambiguous_match_error)
     EXPECT_EQ(*check, "line one\nline dos\nline three");
 
     auto ambiguous = reg.call("multi_edit",
-                              R"({"path":"edit.txt","edits":[{"old_string":"line ","new_string":"LINE "}]})");
+                              R"({"path":"edit.txt","edits":"[{\"old_string\":\"line \",\"new_string\":\"LINE \"}]"})");
     ASSERT_FALSE(ambiguous);
     EXPECT_NE(ambiguous.error().find("ambiguous match"), std::string::npos);
 
     auto clean = reg.call("multi_edit",
-                          R"({"path":"edit.txt","edits":[{"old_string":"line three","new_string":"line tres"}]})");
+                          R"({"path":"edit.txt","edits":"[{\"old_string\":\"line three\",\"new_string\":\"line tres\"}]"})");
     ASSERT_TRUE(clean);
     auto final_text = reg.call("read_file", R"({"path":"edit.txt"})");
     ASSERT_TRUE(final_text);

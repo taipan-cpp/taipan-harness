@@ -358,7 +358,7 @@ inline void SseParser::fold_delta_object(taipan::codec::event_stream& in) noexce
                     ensure_tool_call(tool_idx);
                 }
             } else if (ev->kind == EventKind::StringValue) {
-                if (pending_key == "id") {
+                if (pending_key == "id") { ensure_tool_call(tool_idx);
                     auto& tc = msg_.tool_calls[tool_idx];
                     if (tc.id.empty()) tc.id = std::string{ev->text};   // first id wins (owned copy)
                 } else if (pending_key == "name") {

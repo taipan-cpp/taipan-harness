@@ -62,7 +62,9 @@ struct edit_spec {
 
 struct multi_edit_args {
     [[=taipan::openapi::min_length{1}]] std::string path;
-    std::vector<edit_spec> edits;
+    // Flat schema: `edits` is a JSON-string payload (GigaChat / Cloud.ru
+    // converters reject nested arrays of objects in tool schemas — HTTP 422).
+    [[=taipan::openapi::min_length{1}]] std::string edits;
 };
 
 struct run_command_args {
