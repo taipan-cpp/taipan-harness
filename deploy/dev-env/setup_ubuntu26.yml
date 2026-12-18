@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MIT
+# deploy/dev-env/setup_ubuntu26.yml — idempotent one-shot playbook for the
+# taipan-harness C++26 development environment on Ubuntu 26.04.
+#
+#   ansible-playbook -i localhost, -c local deploy/dev-env/setup_ubuntu26.yml
+#
+# What it does (and nothing more):
+#   * installs the Wave-4.4 toolchain: g++-16 (C++26 + -freflection), cmake,
+#     ninja-build, git, libssl-dev (HTTP/2 + SSE transport), libgtest-dev;
+#   * drops /etc/security/limits.d/99-taipan-no-coredump.conf with
+#     `* hard core 0` / `* soft core 0` so ASan/UBSan runs never fill the disk
+#     with multi-gigabyte core dumps (AGENTS.md §3 resource guard).
+#
+# No daemon is started, no ports are opened, no keys are written. The playbook
+# is safe to re-run: apt is a no-op when packages are present and the limits
+# file is only written when its content changes (idempotent by construction).
+---
+- name: Bootstrap taipan-harness C++26 dev environment on Ubuntu 26.04
+  hosts: all
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Install C++26 toolchain and build/runtime deps
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        state: present
+        pkg:
+          - g++-16
+          - cmake
+          - ninja-build
+          - git
+          - libssl-dev
+          - libgtest-dev
+
+    - name: Disable core dumps for ASan runs (limits.d, no coredumpctl override)
+      ansible.builtin.copy:
+        dest: /etc/security/limits.d/99-taipan-no-coredump.conf
+        mode: "0644"
+        owner: root
+        group: root
+        content: |
+          # taipan-harness: keep the disk clean during -fsanitize=address,undefined runs.
+          * hard core 0
+          * soft core 0
+      notify: Restart nothing — limits apply at next login
+
+  handlers:
+    - name: Restart nothing — limits apply at next login
+      ansible.builtin.debug:
+        msg: "limits.d/99-taipan-no-coredump.conf updated; new sessions pick up ulimit -c 0."
