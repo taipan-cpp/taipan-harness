@@ -33,6 +33,7 @@ struct StepCompletedEvent {
     std::string git_diff;
     std::string tool_name;
     std::string wave_goal;
+    std::string arguments_json;  // Wave 4.4: raw arguments_json of the tool call (CLI --verbose feed)
 };
 
 /// Emitted by WatchdogPlugin when the repeat detector fires StuckInLoop. The

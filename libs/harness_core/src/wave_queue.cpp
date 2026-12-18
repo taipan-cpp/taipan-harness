@@ -34,7 +34,7 @@ WaveQueue::WaveQueue(std::string repo_dir, std::vector<Wave> waves,
 
 auto WaveQueue::run(const taipan::llm::HarnessConfig& profiles,
                     ToolExecutorRegistry& tools,
-                    int max_turns) -> std::expected<std::vector<std::string>, std::string>
+                    int max_turns, bool verbose) -> std::expected<std::vector<std::string>, std::string>
 {
     std::vector<std::string> reports;
     reports.reserve(waves_.size());
@@ -63,7 +63,7 @@ auto WaveQueue::run(const taipan::llm::HarnessConfig& profiles,
         });
         ctx.install(std::make_unique<WatchdogPlugin>(repo_dir_));
         // tools is borrowed (the test owns the BuiltinToolsPlugin).
-        AgentLoop loop{ctx, tools, AgentLoop::Config{profiles, repo_dir_, max_turns}};
+        AgentLoop loop{ctx, tools, AgentLoop::Config{profiles, repo_dir_, max_turns, verbose}};
 
         // (2) run the wave (AgentLoop handles architect escalation internally;
         // on a stuck-again/no-architect abort it already rolled back).

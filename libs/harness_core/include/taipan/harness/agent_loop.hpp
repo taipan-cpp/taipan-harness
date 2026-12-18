@@ -67,6 +67,7 @@ class AgentLoop {
         taipan::llm::HarnessConfig profiles{};
         std::string repo_dir;
         int max_turns{16};
+        bool verbose{false};  // Wave 4.4: --verbose CLI feed (tool args preview + architect hint), stdout only
     };
 
     AgentLoop(Context& ctx, ToolExecutorRegistry& tools, Config cfg);
@@ -94,7 +95,7 @@ class AgentLoop {
     [[nodiscard]] auto post_architect(std::string_view user_text) -> std::expected<std::string, std::string>;
     [[nodiscard]] auto git_diff() const -> std::string;
     [[nodiscard]] auto handle_alerts() -> std::expected<void, std::string>;
-    void record_step(std::string_view tool_name, std::string_view error_text);
+    void record_step(std::string_view tool_name, std::string_view arguments_json, std::string_view error_text);
     [[nodiscard]] auto tool_result_json(std::string_view result_json, bool ok) const -> std::string;
 
     Context& ctx_;

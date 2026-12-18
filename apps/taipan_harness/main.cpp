@@ -4,11 +4,10 @@
 // `taipan_harness` mounts the Wave-4.2c microkernel (BuiltinToolsPlugin +
 // WatchdogPlugin) and the Wave-4.3 McpClientPlugin (live MCP stdio/HTTP servers
 // + the `register_mcp_plugin` hot-reload tool), then either runs ONE wave
-// (`--wave "task"`, auto commit/rollback by WaveQueue) or an interactive REPL
+// (`--wave "<task>"`, auto commit/rollback by WaveQueue) or an interactive REPL
 // that reads one wave goal per stdin line and prints compact progress: tool
 // steps, WatchdogPlugin firings, the wave verdict and the final git diff.
 
-#include "taipan/harness/agent_loop.hpp"
 #include "taipan/harness/app_config.hpp"
 #include "taipan/harness/builtin_tools.hpp"
 #include "taipan/harness/git_utils.hpp"
@@ -79,25 +78,51 @@ void mount_harness(Context& ctx, const std::filesystem::path& repo_dir,
 }
 
 [[nodiscard]] auto run_one_wave(Context& ctx, ToolExecutorRegistry& reg, AppConfig& cfg,
-                                const std::filesystem::path& repo_dir, std::string_view goal) -> bool
+                                const std::filesystem::path& repo_dir, std::string_view goal, bool verbose) -> bool
 {
     // Live progress feed (compact TUI vocabulary, AGENTS.md §3: no per-token
     // chatter — one line per step / alert at most). The tool name rides
     // StepCompletedEvent, so the CLI shows which tool ran and whether it
-    // succeeded before the final [commit] / [rollback] line. The callbacks
-    // receive the events forwarded from the wave's internal Context bus —
-    // without this forwarding the outer CLI never saw step progress.
+    // succeeded before the final [commit] / [rollback] line. With `--verbose`
+    // the raw arguments_json preview (first 120 characters) rides along.
+    // The callbacks receive the events forwarded from the wave's internal
+    // Context bus — without this forwarding the outer CLI never saw step
+    // progress.
     WaveQueue queue{repo_dir.string(), {Wave{std::string{goal}}},
                     [&](const StepCompletedEvent& e) {
-                        if (e.error_text.empty()) std::cout << "[step] " << e.tool_name << " ok\n";
-                        else std::cout << "[step] " << e.tool_name << " error: " << e.error_text.substr(0, 220) << '\n';
+                        if (!verbose) {
+                            if (e.error_text.empty()) std::cout << "[step] " << e.tool_name << " ok\n";
+                            else std::cout << "[step] " << e.tool_name << " error: " << e.error_text.substr(0, 220) << '\n';
+                        } else {
+                            // AGENTS.md §3: stdout only, fflush so the line
+                            // lands in the terminal immediately (no file logs).
+                            // The whole preview is materialised into an owned
+                            // std::string first: passing a string_view taken
+                            // from a prvalue .substr() straight into the `<<`
+                            // chain dangles under ASan (libstdc++ picks the
+                            // string_view overload for the preview argument).
+                            const std::string args_preview{e.arguments_json.substr(0, 120)};
+                            std::string line;
+                            line.reserve(64 + e.tool_name.size() + args_preview.size());
+                            line += "[step] ";
+                            line += e.tool_name;
+                            line += "(";
+                            line += args_preview;
+                            if (e.error_text.empty()) {
+                                line += ") -> ok";
+                            } else {
+                                line += ") -> error: ";
+                                line += e.error_text.substr(0, 220);
+                            }
+                            std::cout << line << '\n';
+                        }
                         std::fflush(stdout);   // AGENTS.md §3: each progress line lands in the terminal immediately
                     },
                     [&](const WatchdogAlertEvent& e) {
                         std::cout << "[watchdog] " << e.summary.substr(0, 220) << '\n';
                         std::fflush(stdout);
                     }};
-    auto result = queue.run(cfg.profiles, reg, 16);
+    auto result = queue.run(cfg.profiles, reg, 16, verbose);
     if (!result) {
         std::cout << "[rollback] wave aborted: " << result.error().substr(0, 400) << '\n';
         return false;
@@ -114,6 +139,7 @@ auto main(int argc, char* argv[]) -> int
     std::filesystem::path config_path = "taipan.json";
     std::optional<std::string> wave_text;
     std::filesystem::path repo_dir = std::filesystem::current_path();
+    bool verbose = false;
 
     for (std::size_t i = 1; i < args.size(); ++i) {
         const std::string_view arg = args[i];
@@ -123,10 +149,13 @@ auto main(int argc, char* argv[]) -> int
             wave_text = args[++i];
         } else if (arg == "--repo" && i + 1 < args.size()) {
             repo_dir = args[++i];
+        } else if (arg == "--verbose") {
+            verbose = true;
         } else if (arg == "--help") {
             std::cout << "taipan_harness (Wave 4.3): --config <path> (default taipan.json)\n"
                       << "  --wave \"<task>\"     single wave via WaveQueue (auto commit/rollback)\n"
                       << "  --repo <dir>         git working tree (default: cwd)\n"
+                      << "  --verbose            print tool-call arguments previews and architect escalation hints\n"
                       << "  no --wave            REPL: one wave goal per stdin line (exit/quit)\n";
             return EXIT_SUCCESS;
         }
@@ -145,19 +174,20 @@ auto main(int argc, char* argv[]) -> int
     mount_harness(ctx, repo_dir, cfg, config_path.string());
 
     if (wave_text) {
-        const bool ok = run_one_wave(ctx, *reg, cfg, repo_dir, *wave_text);
+        const bool ok = run_one_wave(ctx, *reg, cfg, repo_dir, *wave_text, verbose);
         std::cout << "[diff]\n" << print_diff_brief(repo_dir.string()) << '\n';
         ctx.dispose();
         return ok ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
-    // REPL: one wave per line, compact progress + final diff/commit line.
+    // REPL: one wave per line, compact progress + final diff/commit line; the
+    // verbose flag is forwarded to every run_one_wave call unchanged.
     std::cout << "taipan_harness REPL (Wave 4.3) — one wave goal per line, 'exit' to quit\n";
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
         if (line == "exit" || line == "quit") break;
-        const bool ok = run_one_wave(ctx, *reg, cfg, repo_dir, line);
+        const bool ok = run_one_wave(ctx, *reg, cfg, repo_dir, line, verbose);
         std::cout << "[diff]\n" << print_diff_brief(repo_dir.string()) << '\n';
         if (!ok) std::cout << "(wave failed — rolled back to the wave checkpoint)\n";
     }

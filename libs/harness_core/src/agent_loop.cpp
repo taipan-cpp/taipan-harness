@@ -29,6 +29,7 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -156,12 +157,13 @@ auto AgentLoop::git_diff() const -> std::string
     return git::diff_text(cfg_.repo_dir);
 }
 
-void AgentLoop::record_step(std::string_view tool_name, std::string_view error_text)
+void AgentLoop::record_step(std::string_view tool_name, std::string_view arguments_json, std::string_view error_text)
 {
     // Empty error_text == progress: the hash changes and the watchdog counter
     // resets (taipan::watchdog semantics). The diff rides the event so the
     // plugin and the escalation dump see the same working-tree state.
-    ctx_.bus().emit(StepCompletedEvent{std::string{error_text}, git_diff(), std::string{tool_name}, wave_goal_});
+    ctx_.bus().emit(StepCompletedEvent{std::string{error_text}, git_diff(), std::string{tool_name}, wave_goal_,
+                                     std::string{arguments_json}});
 }
 
 auto AgentLoop::tool_result_json(std::string_view result_json, bool ok) const -> std::string
@@ -216,6 +218,12 @@ auto AgentLoop::handle_alerts() -> std::expected<void, std::string>
                                    "; rolled back to " + std::string{checkpoint_hash_});
         }
         // The hint re-enters the worker conversation verbatim (compressed).
+        if (cfg_.verbose) {
+            // AGENTS.md §3: stdout only, no file logs; each progress line lands
+            // in the terminal immediately. 200 characters preview cap.
+            std::cout << "[architect] escalation hint: " << hint->substr(0, 200) << '\n';
+            std::fflush(stdout);
+        }
         history_.push_back(taipan::llm::ChatMessage{"user", "ARCHITECT HINT (watchdog digest: " + a.summary + "): " + *hint});
     }
     return {};
@@ -321,7 +329,7 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
             // tool conversation ("converting tool message: function not found").
             std::string tool_content;
             if (!r) {
-                record_step(tc.name, r.error());
+                record_step(tc.name, tc.arguments_json, r.error());
                 tool_content = tool_result_json(taipan::llm::escape_json_string(r.error()), /*ok=*/false);
                 if (duplicate_note) {
                     tool_content.resize(tool_content.size() - 1);
@@ -332,7 +340,7 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
                     tool_content += '}';
                 }
             } else {
-                record_step(tc.name, "");
+                record_step(tc.name, tc.arguments_json, "");
                 tool_content = tool_result_json(taipan::llm::escape_json_string(r.value()), /*ok=*/true);
                 if (duplicate_note) {
                     tool_content.resize(tool_content.size() - 1);

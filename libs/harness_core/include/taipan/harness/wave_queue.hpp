@@ -49,12 +49,16 @@ class WaveQueue {
 
     /// Runs the waves in order. `tools` is a borrowed registry the caller owns
     /// (typically BuiltinToolsPlugin + test tools mounted with workspace_root
-    /// == repo_dir). `max_turns` is forwarded to each AgentLoop. Returns the
-    /// per-wave success reports on full success; the first failure rolls back
-    /// to that wave's checkpoint and returns its short abort report.
+    /// == repo_dir). `max_turns` is forwarded to each AgentLoop. `verbose`
+    /// mirrors the CLI `--verbose` flag (default false): the per-wave AgentLoop
+    /// prints `[step] <tool>(<args preview>) -> ok/error` and
+    /// `[architect] escalation hint: ...` to stdout (AGENTS.md §3: stdout
+    /// only, no file logs). Returns the per-wave success reports on full
+    /// success; the first failure rolls back to that wave's checkpoint and
+    /// returns its short abort report.
     [[nodiscard]] auto run(const taipan::llm::HarnessConfig& profiles,
                            ToolExecutorRegistry& tools,
-                           int max_turns = 16) -> std::expected<std::vector<std::string>, std::string>;
+                           int max_turns = 16, bool verbose = false) -> std::expected<std::vector<std::string>, std::string>;
 
     [[nodiscard]] auto repo_dir() const noexcept -> const std::string& { return repo_dir_; }
 
