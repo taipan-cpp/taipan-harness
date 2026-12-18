@@ -110,9 +110,13 @@ auto AgentLoop::tools_json() const -> std::string
         out += "{\"type\":\"function\",\"function\":{\"name\":";
         out += taipan::llm::escape_json_string(tool.name);
         out += ",\"description\":";
-        out += taipan::llm::escape_json_string(tool.description);
+        // GigaChat / Cloud.ru gateways reject a tools entry whose
+        // "description" is empty (HTTP 422): fall back to the tool name.
+        out += taipan::llm::escape_json_string(tool.description.empty() ? tool.name : tool.description);
         out += ",\"parameters\":";
-        out += tool.input_schema.empty() ? "{}" : tool.input_schema;
+        // "parameters" must be a valid JSON object (GigaChat / Cloud.ru 422
+        // compliance); an empty schema becomes {"type":"object","properties":{}}.
+        out += tool.input_schema.empty() ? R"({"type":"object","properties":{}})" : tool.input_schema;
         out += "}}";
     }
     out += ']';
@@ -271,15 +275,19 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
 
         for (const auto& tc : res.assistant.tool_calls) {
             auto r = tools_.call(tc.name, tc.arguments_json);
+            // GigaChat / Cloud.ru 422 compliance: the "tool" message content
+            // must be a valid JSON object ({"result":...} / {"error":...}),
+            // not a bare string (the gateway parses the content value).
+            std::string tool_content;
             if (!r) {
                 record_step(r.error());
-                history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = "error: " + r.error(),
-                                                            .tool_call_id = tc.id, .name = tc.name});
+                tool_content = "{\"error\":" + taipan::llm::escape_json_string(r.error()) + "}";
             } else {
                 record_step("");
-                history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = r.value(),
-                                                            .tool_call_id = tc.id, .name = tc.name});
+                tool_content = "{\"result\":" + taipan::llm::escape_json_string(r.value()) + "}";
             }
+            history_.push_back(taipan::llm::ChatMessage{.role = "tool", .content = std::move(tool_content),
+                                                        .tool_call_id = tc.id, .name = tc.name});
             // An alert may have fired during record_step (synchronous bus):
             // escalate once, or rollback + abort the wave.
             if (auto h = handle_alerts(); !h) return std::unexpected(h.error());

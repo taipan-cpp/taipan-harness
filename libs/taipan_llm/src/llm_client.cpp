@@ -462,6 +462,85 @@ inline bool recv_step(int fd, SSL* ssl, SseParser& parser, SseTokenCallback* on_
 
 } // namespace
 
+// --- chunked Transfer-Encoding helpers (RFC 9112 §6.1 / §7.1) ------------------
+// Error responses from the Cloud.ru / GigaChat gateway arrive with
+// `Transfer-Encoding: chunked`; the raw body bytes are chunk-size lines +
+// data, so the HTTP >= 400 diagnostics below must decode the chunks before
+// the server message is surfaced (otherwise the snippet shows "0" / sizes).
+
+[[nodiscard]] inline auto ci_contains(std::string_view haystack, std::string_view needle) noexcept -> bool
+{
+    if (needle.empty()) return true;
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+[[nodiscard]] inline auto ci_starts_with(std::string_view s, std::string_view prefix) noexcept -> bool
+{
+    if (s.size() < prefix.size()) return false;
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline auto headers_are_chunked(std::string_view headers) noexcept -> bool
+{
+    std::size_t i = 0;
+    while (i < headers.size()) {
+        auto nl = headers.find("\r\n", i);
+        auto line = (nl == std::string_view::npos) ? headers.substr(i) : headers.substr(i, nl - i);
+        if (ci_starts_with(line, "transfer-encoding:") || ci_starts_with(line, "Transfer-Encoding:")) {
+            auto value = line.substr(line.find(':') + 1);
+            while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+            if (ci_contains(value, "chunked")) return true;
+        }
+        if (nl == std::string_view::npos) break;
+        i = nl + 2;
+    }
+    return false;
+}
+
+[[nodiscard]] inline auto decode_chunked_body(std::string_view body) -> std::string
+{
+    std::string out;
+    out.reserve(body.size());
+    std::size_t i = 0;
+    while (i < body.size()) {
+        auto crlf = body.find("\r\n", i);
+        if (crlf == std::string_view::npos) break;
+        std::string_view line = body.substr(i, crlf - i);
+        if (auto semi = line.find(';'); semi != std::string_view::npos) line = line.substr(0, semi);
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+        std::size_t chunk_size = 0;
+        auto [ptr, ec] = std::from_chars(line.data(), line.data() + line.size(), chunk_size, 16);
+        if (ec != std::errc{} || ptr != line.data() + line.size()) break;
+        i = crlf + 2;
+        if (chunk_size == 0) {
+            if (i + 2 <= body.size() && body.substr(i, 2) == "\r\n") i += 2;
+            break;
+        }
+        if (i + chunk_size + 2 > body.size()) break; // truncated chunk
+        out.append(body.data() + i, chunk_size);
+        i += chunk_size;
+        if (i + 2 > body.size() || body.substr(i, 2) != "\r\n") break;
+        i += 2;
+    }
+    return out;
+}
+
 auto chat_messages_json(const std::vector<ChatMessage>& msgs) -> std::string
 {
     std::string out;
@@ -638,12 +717,19 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
     // On HTTP error statuses the first ~200 body bytes (control characters
     // stripped) are appended to the error text so API diagnostics (e.g. the
     // cause of a `400 Bad Request`) are visible without a wire trace.
+    // A chunked `Transfer-Encoding` body is decoded first (RFC 9112 §6.1)
+    // so the real server message surfaces instead of chunk-size lines.
     if (http_status >= 400 && headers_done && header_end + 4 < wire.size()) {
         std::string_view body{wire};
         body.remove_prefix(header_end + 4);
+        std::string decoded;
+        if (headers_are_chunked({wire.data(), header_end})) {
+            decoded = decode_chunked_body(body);
+        }
+        std::string_view source = decoded.empty() ? body : std::string_view{decoded};
         std::string snippet;
-        snippet.reserve(std::min(body.size(), std::size_t{200}));
-        for (char c : body) {
+        snippet.reserve(std::min(source.size(), std::size_t{200}));
+        for (char c : source) {
             if (static_cast<unsigned char>(c) < 0x20) continue;
             snippet.push_back(c);
             if (snippet.size() >= 200) break;

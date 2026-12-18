@@ -800,7 +800,7 @@ struct HttpsMock {
     HttpsMock& operator=(HttpsMock&&) = delete;
 };
 
-[[nodiscard]] static auto make_https_mock(const std::string& sse, int status = 200) -> std::unique_ptr<HttpsMock>
+[[nodiscard]] static auto make_https_mock(const std::string& sse, int status = 200, bool chunked = false) -> std::unique_ptr<HttpsMock>
 {
     auto ms = std::make_unique<HttpsMock>();
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -843,7 +843,7 @@ struct HttpsMock {
         throw std::runtime_error("https mock: SSL_CTX_use_certificate/PrivateKey failed");
     }
 
-    ms->worker = std::thread{[fd, ctx = ms->ctx.get(), sse, status, &stop = ms->stop] {
+    ms->worker = std::thread{[fd, ctx = ms->ctx.get(), sse, status, chunked, &stop = ms->stop] {
         struct ListenGuard {
             int fd;
             ~ListenGuard() noexcept { if (fd >= 0) ::close(fd); }
@@ -856,7 +856,7 @@ struct HttpsMock {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 break;
             }
-            std::thread{[cfd, ctx, sse, status] {
+            std::thread{[cfd, ctx, sse, status, chunked] {
                 struct ConnGuard {
                     int fd;
                     ~ConnGuard() noexcept { if (fd >= 0) ::close(fd); }
@@ -877,11 +877,25 @@ struct HttpsMock {
                     if (req.find("\r\n\r\n") != std::string::npos) break;
                 }
                 const std::string body = sse;
-                std::string head = "HTTP/1.1 " + std::to_string(status) + " " + reason_phrase(status) +
-                                   "\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                                   "Connection: close\r\nContent-Length: " +
-                                   std::to_string(body.size()) + "\r\n\r\n";
-                const std::string resp = head + body;
+                std::string resp;
+                if (chunked) {
+                    std::string chunks;
+                    for (std::size_t off = 0; off < body.size(); ) {
+                        const auto n = std::min<std::size_t>(body.size() - off, 7);
+                        chunks += std::to_string(n) + "\r\n" + body.substr(off, n) + "\r\n";
+                        off += n;
+                    }
+                    chunks += "0\r\n\r\n";
+                    resp = "HTTP/1.1 " + std::to_string(status) + " " + reason_phrase(status) +
+                           "\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                           "Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks;
+                } else {
+                    std::string head = "HTTP/1.1 " + std::to_string(status) + " " + reason_phrase(status) +
+                                       "\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                       "Connection: close\r\nContent-Length: " +
+                                       std::to_string(body.size()) + "\r\n\r\n";
+                    resp = head + body;
+                }
                 for (int sent = 0; sent < static_cast<int>(resp.size()); ) {
                     const int r = ::SSL_write(ssl.get(), resp.data() + sent, static_cast<int>(resp.size()) - sent);
                     if (r <= 0) break;
@@ -956,4 +970,30 @@ TEST(LlmClientIntegration, HttpsMockServer400BodyReachesErrorText)
     EXPECT_NE(res.error_text.find("HTTP 400"), std::string::npos) << res.error_text;
     // The first ~200 body bytes (control chars stripped) surface in error_text.
     EXPECT_NE(res.error_text.find("bad request cause"), std::string::npos) << res.error_text;
+}
+
+TEST(LlmClientIntegration, HttpsMockServer422ChunkedBodyReachesErrorText)
+{
+    const std::string body = R"({"error":{"message":"validation failed: content must be object","type":"invalid_request"}})";
+    auto ms = make_https_mock(body, 422, true /* chunked */);
+    ASSERT_NE(ms->port, 0);
+
+    taipan::llm::ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "https://127.0.0.1:" + std::to_string(ms->port) + "/v1/chat/completions";
+    prof.model = "mock-1";
+    prof.timeout_ms = 2500;
+    prof.temperature = 0;
+    prof.max_tokens = 4;
+    prof.tls_verify_peer = false;
+
+    taipan::llm::LlmClient client;
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+
+    EXPECT_EQ(res.http_status, 422);
+    EXPECT_NE(res.error_text.find("HTTP 422"), std::string::npos) << res.error_text;
+    // The chunked Transfer-Encoding body must be decoded before the snippet is
+    // taken: the real server message surfaces, not the "7"/"0" chunk sizes.
+    EXPECT_NE(res.error_text.find("validation failed"), std::string::npos) << res.error_text;
+    EXPECT_EQ(res.error_text.find("0\r\n\r\n"), std::string::npos) << res.error_text;
 }

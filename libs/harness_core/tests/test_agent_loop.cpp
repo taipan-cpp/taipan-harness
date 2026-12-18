@@ -556,6 +556,11 @@ TEST(AgentLoop, PostStreamSendsToolsArrayToolChoiceAndToolCallId)
         r.add_tool("echo_tool", [](std::string_view /*args_json*/) -> std::expected<std::string, std::string> {
             return std::string{"echo: ok"};
         }, R"({"type":"object"})", "echoes its input back");
+        // Tool registered WITHOUT a description: tools_json() must fall back to
+        // the tool name so the "description" field is never empty (HTTP 422).
+        r.add_tool("no_desc_tool", [](std::string_view /*args_json*/) -> std::expected<std::string, std::string> {
+            return std::string{"x"};
+        }, R"({"type":"object"})");
     });
     HarnessConfig profiles;
     profiles.worker = worker_profile(rs.port);
@@ -580,6 +585,13 @@ TEST(AgentLoop, PostStreamSendsToolsArrayToolChoiceAndToolCallId)
     // Turn 2's messages array must carry the tool result with tool_call_id.
     EXPECT_NE(captured[1].find("\"role\":\"tool\""), std::string::npos) << captured[1];
     EXPECT_NE(captured[1].find("\"tool_call_id\":\"call_1\""), std::string::npos) << captured[1];
+    // GigaChat / Cloud.ru 422 compliance: the tool result content must be a
+    // JSON object {"result":"echo: ok"} (a string value that parses as JSON),
+    // not a bare string.
+    EXPECT_NE(captured[1].find(R"("content":"{\"result\":\"echo: ok\"}")"), std::string::npos) << captured[1];
+    // The tools array must carry a non-empty "description" for every tool:
+    // no_desc_tool has no description, so tools_json() substitutes its name.
+    EXPECT_NE(captured[0].find(R"("description":"no_desc_tool")"), std::string::npos) << captured[0];
 
     // Turn 2's messages array must also carry the assistant message with the
     // tool_calls array even though its content is empty (the first turn's
@@ -592,6 +604,46 @@ TEST(AgentLoop, PostStreamSendsToolsArrayToolChoiceAndToolCallId)
     EXPECT_NE(captured[1].find("\"name\":\"echo_tool\""), std::string::npos) << captured[1];
     // The tool result message must carry both tool_call_id and the function name.
     EXPECT_NE(captured[1].find("\"tool_call_id\":\"call_1\",\"name\":\"echo_tool\""), std::string::npos) << captured[1];
+
+    fs::remove_all(tmp, ec);
+}
+
+// --- 6. tool error content is wrapped in a {"error":"..."} JSON object ---------
+
+TEST(AgentLoop, ToolErrorContentIsJsonObject)
+{
+    const fs::path tmp = fs::temp_directory_path() / ("taipan_agent_toolerr_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    auto script = std::make_shared<ScriptedMock>();
+    script->bodies = {
+        worker_tool_call("fail_tool", "{}"),
+        worker_content("recovered"),
+    };
+    std::vector<std::string> captured(script->bodies.size());
+    auto rs = make_raw_scripted_server(script->bodies, captured);
+    ASSERT_NE(rs.port, 0);
+
+    auto [ctx, reg] = mount_harness(tmp, [](ToolExecutorRegistry& r) {
+        r.add_tool("fail_tool", [](std::string_view /*args_json*/) { return std::unexpected(std::string{"boom"}); },
+                   R"({"type":"object"})");
+    });
+    HarnessConfig profiles;
+    profiles.worker = worker_profile(rs.port);
+
+    AgentLoop loop{*ctx, *reg, AgentLoop::Config{profiles, tmp.string(), 8}};
+    auto result = loop.run("fail once then recover", "unused-checkpoint");
+    ctx->dispose();
+    if (rs.worker.joinable()) rs.worker.join();
+
+    ASSERT_TRUE(result) << result.error();
+    EXPECT_NE(result->find("recovered"), std::string::npos);
+    ASSERT_GE(captured.size(), 2u);
+    // The tool message must carry {"error":"boom"} as its content object.
+    EXPECT_NE(captured[1].find(R"("role":"tool")"), std::string::npos) << captured[1];
+    EXPECT_NE(captured[1].find(R"("content":"{\"error\":\"boom\"}")"), std::string::npos) << captured[1];
 
     fs::remove_all(tmp, ec);
 }
