@@ -43,19 +43,22 @@ struct AppConfig {
 
 [[nodiscard]] inline auto mcp_server_to_json(const McpServerConfig& s) -> std::string
 {
-    std::string out = "{\"name\":\"";          // (name/transport/command/url are plain names — escape below)
+    std::string out = "{\"name\":";
     out += taipan::llm::escape_json_string(s.name);
-    out += "\",\"transport\":\"" + taipan::llm::escape_json_string(s.transport) + "\"";
-    out += ",\"command\":\"" + taipan::llm::escape_json_string(s.command) + "\"";
+    out += ",\"transport\":";
+    out += taipan::llm::escape_json_string(s.transport);
+    out += ",\"command\":";
+    out += taipan::llm::escape_json_string(s.command);
     out += ",\"args\":[";
     bool first = true;
     for (const auto& a : s.args) {
         if (!first) out += ',';
         first = false;
-        out += '"' + taipan::llm::escape_json_string(a) + '"';
+        out += taipan::llm::escape_json_string(a);
     }
     out += "]";
-    out += ",\"url\":\"" + taipan::llm::escape_json_string(s.url) + "\"";
+    out += ",\"url\":";
+    out += taipan::llm::escape_json_string(s.url);
     out += ",\"timeout_ms\":" + std::to_string(s.timeout_ms);
     out += '}';
     return out;

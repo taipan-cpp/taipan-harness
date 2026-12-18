@@ -660,3 +660,264 @@ TEST(AgentLoop, ToolErrorContentIsJsonObject)
 
     fs::remove_all(tmp, ec);
 }
+
+// --- 7. outgoing wire body is 100% valid JSON (strict parse + taipan codec) ----
+#include <coroutine>
+
+[[nodiscard]] static auto json_body_source(std::string text) -> taipan::codec::Generator<std::span<const char>>
+{
+    if (!text.empty()) co_yield std::span<const char>{text.data(), text.size()};
+}
+
+struct StrictJsonValidator {
+    std::string_view s;
+    std::size_t pos{0};
+    std::size_t error_pos{std::string_view::npos};
+
+    [[nodiscard]] auto valid() -> bool
+    {
+        skip_ws();
+        if (pos >= s.size()) { error_pos = 0; return false; }
+        if (!parse_value()) return false;
+        skip_ws();
+        if (pos != s.size()) { error_pos = pos; return false; }
+        return true;
+    }
+
+  private:
+    void skip_ws()
+    {
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) ++pos;
+    }
+    [[nodiscard]] bool parse_string()
+    {
+        ++pos; // opening quote
+        while (pos < s.size()) {
+            const char c = s[pos];
+            if (c == '"') { ++pos; return true; }
+            if (c == '\\') {
+                ++pos;
+                if (pos >= s.size()) { error_pos = pos; return false; }
+                const char e = s[pos];
+                if (e == 'u') {
+                    if (s.size() - pos < 5) { error_pos = pos; return false; }
+                    for (int i = 1; i < 5; ++i)
+                        if (!hex_digit(s[pos + i])) { error_pos = pos; return false; }
+                    pos += 5;
+                    continue;
+                }
+                if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't') {
+                    error_pos = pos;
+                    return false;
+                }
+                ++pos;
+                continue;
+            }
+            if (static_cast<unsigned char>(c) < 0x20) { error_pos = pos; return false; }
+            ++pos;
+        }
+        error_pos = pos;
+        return false; // unterminated string
+    }
+    [[nodiscard]] bool parse_number()
+    {
+        if (pos >= s.size()) { error_pos = pos; return false; }
+        if (s[pos] == '-') ++pos;
+        if (pos >= s.size()) { error_pos = pos; return false; }
+        if (s[pos] == '0') {
+            ++pos;
+        } else if (s[pos] >= '1' && s[pos] <= '9') {
+            ++pos;
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+        } else {
+            error_pos = pos;
+            return false;
+        }
+        if (pos < s.size() && s[pos] == '.') {
+            ++pos;
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') { error_pos = pos; return false; }
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+        }
+        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+            ++pos;
+            if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') { error_pos = pos; return false; }
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+        }
+        return true;
+    }
+    [[nodiscard]] bool expect_literal(std::string_view lit)
+    {
+        if (s.size() - pos < lit.size() || s.substr(pos, lit.size()) != lit) { error_pos = pos; return false; }
+        pos += lit.size();
+        return true;
+    }
+    [[nodiscard]] bool parse_value()
+    {
+        skip_ws();
+        if (pos >= s.size()) { error_pos = pos; return false; }
+        switch (s[pos]) {
+        case '{': return parse_object();
+        case '[': return parse_array();
+        case '"': return parse_string();
+        case 't': return expect_literal("true");
+        case 'f': return expect_literal("false");
+        case 'n': return expect_literal("null");
+        case '-': case '0': case '1': case '2': case '3': case '4':
+        case '5': case '6': case '7': case '8': case '9': return parse_number();
+        default: error_pos = pos; return false;
+        }
+    }
+    [[nodiscard]] bool parse_object()
+    {
+        ++pos; // '{'
+        skip_ws();
+        if (pos < s.size() && s[pos] == '}') { ++pos; return true; }
+        for (;;) {
+            skip_ws();
+            if (pos >= s.size() || s[pos] != '"') { error_pos = pos; return false; }
+            if (!parse_string()) return false;
+            skip_ws();
+            if (pos >= s.size() || s[pos] != ':') { error_pos = pos; return false; }
+            ++pos;
+            if (!parse_value()) return false;
+            skip_ws();
+            if (pos >= s.size()) { error_pos = pos; return false; }
+            if (s[pos] == '}') { ++pos; return true; }
+            if (s[pos] != ',') { error_pos = pos; return false; } // the exact wire break
+            ++pos;
+        }
+    }
+    [[nodiscard]] bool parse_array()
+    {
+        ++pos; // '['
+        skip_ws();
+        if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
+        for (;;) {
+            if (!parse_value()) return false;
+            skip_ws();
+            if (pos >= s.size()) { error_pos = pos; return false; }
+            if (s[pos] == ']') { ++pos; return true; }
+            if (s[pos] != ',') { error_pos = pos; return false; }
+            ++pos;
+        }
+    }
+    [[nodiscard]] static auto hex_digit(char c) -> bool
+    {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
+};
+
+[[nodiscard]] static auto taipan_event_walk(std::string_view body) -> bool
+{
+    // Structural walk of the full token stream produced by taipan::codec::json_lex
+    // (the same lexer the SSE/JSON tool-call path consumes). The lexer's Key vs
+    // StringValue labelling is advisory (it keys off object/array context), so
+    // the walk treats Key tokens as valid string values at value positions and
+    // accepts Key or StringValue at the object-key slot — the guarantee we need
+    // is that the WHOLE wire body reduces to one complete JSON value with no
+    // leftover tokens and no structural violation (the byte-level strict
+    // validator below pins exact JSON syntax: commas, braces, escapes).
+    auto chunks = json_body_source(std::string{body});
+    auto lexed = taipan::codec::json_lex(chunks);
+    taipan::codec::event_stream es{lexed};
+    es.start();
+    auto head = es.pull();
+    if (!head) return false;
+    std::function<bool(taipan::codec::JsonEvent)> walk = [&](taipan::codec::JsonEvent ev) -> bool {
+        switch (ev.kind) {
+        case taipan::codec::EventKind::ObjectStart: {
+            for (;;) {
+                auto k = es.pull();
+                if (!k) return false;
+                if (k->kind == taipan::codec::EventKind::ObjectEnd) return true;
+                if (k->kind != taipan::codec::EventKind::Key && k->kind != taipan::codec::EventKind::StringValue) return false;
+                auto v = es.pull();
+                if (!v) return false;
+                if (!walk(*v)) return false;
+            }
+        }
+        case taipan::codec::EventKind::ArrayStart: {
+            for (;;) {
+                auto e = es.pull();
+                if (!e) return false;
+                if (e->kind == taipan::codec::EventKind::ArrayEnd) return true;
+                if (!walk(*e)) return false;
+            }
+        }
+        case taipan::codec::EventKind::Key:
+        case taipan::codec::EventKind::StringValue:
+        case taipan::codec::EventKind::IntValue:
+        case taipan::codec::EventKind::BoolValue:
+        case taipan::codec::EventKind::NullValue: return true;
+        default: return false;
+        }
+    };
+    if (!walk(*head)) return false;
+    return es.peek() == nullptr;
+}
+
+
+TEST(AgentLoop, OutgoingWireBodyIsStrictJson)
+{
+    const fs::path tmp = fs::temp_directory_path() / ("taipan_agent_json_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // AGENTS.md / INTENTS.md carry characters that must survive JSON escaping:
+    // quotes, backslashes, newlines, tabs, a control byte and a UTF-8 rune.
+    write_file(tmp, "AGENTS.md",
+               "AGENTS.md rules:\n"
+               " - quote: \"escape me\"\n"
+               " - backslash: C:\\path\\to\\tool\n"
+               " - tab\there\tfield\n"
+               " - utf8: \u0444\u0430\u0439\u043b\n"
+               " - control: \x01\x02\x03\n");
+    write_file(tmp, "INTENTS.md",
+               "INTENTS.md: \u0444\u0430\u0439\u043b line\n"
+               "second \"quoted\" line with \\\\backslash\\\\ and\n"
+               "a trailing newline:\n"
+               "control byte \x07 here\n");
+
+    // Turn 1: worker emits a tool_call; turn 2: worker answers the tool
+    // result with plain content (the second POST carries the tool message +
+    // assistant tool_calls history — the exact 422 surface).
+    auto script = std::make_shared<ScriptedMock>();
+    script->bodies = {
+        worker_tool_call("run_command", R"({"command":"echo \"quoted\" && cat /tmp\\x","timeout_ms":60000})"),
+        worker_content("wave done"),
+    };
+    std::vector<std::string> captured(script->bodies.size());
+    auto rs = make_raw_scripted_server(script->bodies, captured);
+    ASSERT_NE(rs.port, 0);
+
+    auto [ctx, reg] = mount_harness(tmp, [](ToolExecutorRegistry& r) {
+        r.add_tool("echo_tool", [](std::string_view /*args_json*/) -> std::expected<std::string, std::string> {
+            return std::string{"echo: ok"};
+        }, R"({"type":"object","properties":{"x":{"type":"string"}},"required":["x"]})", "echoes its input back");
+        r.add_tool("no_desc_tool", [](std::string_view /*args_json*/) -> std::expected<std::string, std::string> {
+            return std::string{"x"};
+        }, R"({"type":"object"})");
+    });
+    HarnessConfig profiles;
+    profiles.worker = worker_profile(rs.port);
+
+    AgentLoop loop{*ctx, *reg, AgentLoop::Config{profiles, tmp.string(), 8}};
+    auto result = loop.run("call echo_tool once then report", "unused-checkpoint");
+    ctx->dispose();
+    if (rs.worker.joinable()) rs.worker.join();
+
+    ASSERT_TRUE(result) << result.error();
+    ASSERT_GE(captured.size(), 2u) << "expected two POST bodies (turn 1 + turn 2)";
+
+    for (std::size_t i = 0; i < 2; ++i) {
+        StrictJsonValidator v{captured[i]};
+        EXPECT_TRUE(v.valid()) << "turn " << i << " wire body rejected at byte " << v.error_pos << ":\n"
+                               << captured[i].substr(0, v.error_pos) << "\n---^^---\n" << captured[i];
+        EXPECT_TRUE(taipan_event_walk(captured[i])) << "turn " << i << " taipan::codec event walk failed:\n" << captured[i];
+    }
+
+    fs::remove_all(tmp, ec);
+}
+

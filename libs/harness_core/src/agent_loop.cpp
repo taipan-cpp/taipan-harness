@@ -259,13 +259,13 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
                 bool first_tc = true;
                 for (const auto& tc : res.assistant.tool_calls) {
                     if (!first_tc) tc_json += ','; first_tc = false;
-                    tc_json += "{\"id\":\"";
+                    tc_json += "{\"id\":";
                     tc_json += taipan::llm::escape_json_string(tc.id);
-                    tc_json += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                    tc_json += ",\"type\":\"function\",\"function\":{\"name\":";
                     tc_json += taipan::llm::escape_json_string(tc.name);
-                    tc_json += "\",\"arguments\":\"";
+                    tc_json += ",\"arguments\":";
                     tc_json += taipan::llm::escape_json_string(tc.arguments_json);
-                    tc_json += "\"}}}";
+                    tc_json += "}}";
                 }
                 tc_json += ']';
             }
