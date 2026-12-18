@@ -47,10 +47,12 @@ struct WatchdogAlertEvent {
 
 /// Thin plugin: on_mount subscribes to StepCompletedEvent, feeds the
 /// (error_text, git_diff) state pair into WatchdogEngine::record_step and, on
-/// StuckInLoop, emits WatchdogAlertEvent on the context's EventBus.
+/// StuckInLoop, emits WatchdogAlertEvent on the context's EventBus. The engine
+/// applies the tight error_threshold (default 3) when error_text is non-empty
+/// and the loose success_threshold (default 6) for empty-error read-only steps.
 class WatchdogPlugin final : public IPlugin {
   public:
-    explicit WatchdogPlugin(std::string repo_dir, std::size_t threshold = 3);
+    explicit WatchdogPlugin(std::string repo_dir, std::size_t error_threshold = 3, std::size_t success_threshold = 6);
 
     void on_mount(Context& ctx) override;
     void on_dispose() noexcept override {}  // owns nothing outside the engine

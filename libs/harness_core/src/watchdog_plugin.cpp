@@ -15,8 +15,8 @@
 
 namespace taipan::harness {
 
-WatchdogPlugin::WatchdogPlugin(std::string repo_dir, std::size_t threshold)
-    : repo_dir_{std::move(repo_dir)}, engine_{threshold}
+WatchdogPlugin::WatchdogPlugin(std::string repo_dir, std::size_t error_threshold, std::size_t success_threshold)
+    : repo_dir_{std::move(repo_dir)}, engine_{error_threshold, success_threshold}
 {}
 
 void WatchdogPlugin::on_mount(Context& ctx)

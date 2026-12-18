@@ -3,11 +3,15 @@
 //
 // Covers:
 //   * repeat detector fires WatchdogStatus::StuckInLoop on 3 identical
-//     consecutive (error_text, git_diff) steps (default threshold 3), with a
-//     non-empty compressed summary;
+//     consecutive (error_text, git_diff) steps with non-empty error_text
+//     (default error threshold 3), with a non-empty compressed summary;
+//   * empty error_text (read-only steps: compile / run / status check that do
+//     not change diff_hash) is allowed up to 6 identical consecutive steps
+//     (default success threshold 6) — step 6 fires, steps 1..5 stay Ok;
+//   * the two thresholds are independent constructor arguments;
 //   * counter resets on progress (changed error text OR changed diff) — the
 //     next identical triple no longer fires on the old counter;
-//   * custom threshold and explicit reset();
+//   * explicit reset();
 //   * create_checkpoint() returns HEAD of a throwaway temp git repo;
 //   * rollback_to_checkpoint() restores a tracked file (git reset --hard) and
 //     removes untracked files (git clean -fd), and rejects a bogus hash.
@@ -261,4 +265,72 @@ TEST(WatchdogCheckpoint, FullCycleKeepsWorkingTreeUsable)
     const auto cp2 = WatchdogEngine::create_checkpoint(repo.string());
     ASSERT_TRUE(cp2) << cp2.error();
     EXPECT_NE(*cp2, *cp);
+}
+
+// --- 5. split threshold: empty error_text allows 6 read-only steps --------------
+
+TEST(WatchdogRepeatDetector, EmptyErrorSixIdenticalStepsFireAtSix)
+{
+    WatchdogEngine wd;   // defaults: error 3, success 6
+
+    // Read-only steps: empty error_text, identical diff (diff_hash unchanged).
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(wd.record_step("", "diff: fixed").status, WatchdogStatus::Ok) << "step " << i + 1;
+    }
+    // Step 6 — the loose success threshold is hit, not the tight error one.
+    const auto r6 = wd.record_step("", "diff: fixed");
+    EXPECT_EQ(r6.status, WatchdogStatus::StuckInLoop);
+    EXPECT_FALSE(r6.summary.empty());
+    EXPECT_EQ(wd.repeat_count(), 0u);   // fresh cycle after firing
+}
+
+TEST(WatchdogRepeatDetector, EmptyErrorThreeIdenticalStepsStayOk)
+{
+    // Regression guard for the false rollback: compile + run + status check
+    // are 3 identical read-only steps (empty error, unchanged diff_hash) and
+    // must NOT fire StuckInLoop — the old default-3 behaviour rolled these back.
+    WatchdogEngine wd;
+    EXPECT_EQ(wd.record_step("", "diff: fixed").status, WatchdogStatus::Ok);
+    EXPECT_EQ(wd.record_step("", "diff: fixed").status, WatchdogStatus::Ok);
+    EXPECT_EQ(wd.record_step("", "diff: fixed").status, WatchdogStatus::Ok);
+    EXPECT_EQ(wd.repeat_count(), 3u);
+}
+
+TEST(WatchdogRepeatDetector, ErrorPathStillFiresAtThreeAfterReadOnlySteps)
+{
+    WatchdogEngine wd;
+    // Read-only noise does not loosen the error path: 3 identical failing
+    // steps still fire at the tight default-3 threshold.
+    EXPECT_EQ(wd.record_step("", "diff: fixed").status, WatchdogStatus::Ok);
+    EXPECT_EQ(wd.record_step("compile failed", "diff: fixed").status, WatchdogStatus::Ok);
+    EXPECT_EQ(wd.record_step("compile failed", "diff: fixed").status, WatchdogStatus::Ok);
+    EXPECT_EQ(wd.record_step("compile failed", "diff: fixed").status, WatchdogStatus::StuckInLoop);
+}
+
+TEST(WatchdogRepeatDetector, IndependentThresholdsAreConstructorArgs)
+{
+    // Non-empty error path uses the first argument only.
+    WatchdogEngine tight{2, 9};
+    EXPECT_EQ(tight.record_step("err", "d").status, WatchdogStatus::Ok);
+    EXPECT_EQ(tight.record_step("err", "d").status, WatchdogStatus::StuckInLoop);
+    EXPECT_EQ(tight.error_threshold(), 2u);
+    EXPECT_EQ(tight.success_threshold(), 9u);
+
+    // Empty-error path uses the second argument only.
+    WatchdogEngine loose{9, 2};
+    EXPECT_EQ(loose.record_step("", "d").status, WatchdogStatus::Ok);
+    EXPECT_EQ(loose.record_step("", "d").status, WatchdogStatus::StuckInLoop);
+    EXPECT_EQ(loose.error_threshold(), 9u);
+    EXPECT_EQ(loose.success_threshold(), 2u);
+}
+
+TEST(WatchdogRepeatDetector, MixedErrorAndReadOnlyStepsNeverAccumulate)
+{
+    WatchdogEngine wd;
+    // Alternating empty/non-empty error_text changes the state every step, so
+    // the counter keeps resetting — neither threshold can ever be reached.
+    for (int i = 0; i < 12; ++i) {
+        const std::string_view err = (i % 2 == 0) ? "" : "transient warning";
+        EXPECT_EQ(wd.record_step(err, "diff: fixed").status, WatchdogStatus::Ok) << "step " << i + 1;
+    }
 }

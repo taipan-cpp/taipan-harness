@@ -84,7 +84,18 @@ namespace {
 
 } // namespace
 
-WatchdogEngine::WatchdogEngine(std::size_t threshold) noexcept : threshold_{threshold} {}
+WatchdogEngine::WatchdogEngine(std::size_t error_threshold, std::size_t success_threshold) noexcept
+    : error_threshold_{error_threshold}, success_threshold_{success_threshold}
+{}
+
+auto WatchdogEngine::active_threshold(std::string_view error_text) const noexcept -> std::size_t
+{
+    // A non-empty error_text means the agent repeats the same failure -> the
+    // tight default-3 bark. An empty error_text means read-only progress
+    // (compile / run / status check that leaves diff_hash alone) -> the loose
+    // default-6 allowance, so a compile-run-verify cycle never false-rolls-back.
+    return error_text.empty() ? success_threshold_ : error_threshold_;
+}
 
 auto WatchdogEngine::hash_state(std::string_view text) noexcept -> std::uint64_t
 {
@@ -121,9 +132,10 @@ auto WatchdogEngine::record_step(std::string_view error_text, std::string_view g
 {
     const std::uint64_t eh = hash_state(error_text);
     const std::uint64_t dh = hash_state(git_diff);
+    const std::size_t active = active_threshold(error_text);
 
     if (eh == last_error_hash_ && dh == last_diff_hash_) {
-        if (++repeat_count_ >= threshold_) {
+        if (++repeat_count_ >= active) {
             // Fire once per cycle: reset so the next identical step starts a
             // fresh counter (a shepherd barks again, it does not howl forever).
             const std::size_t fired = repeat_count_;
@@ -142,7 +154,8 @@ auto WatchdogEngine::record_step(std::string_view error_text, std::string_view g
     return {WatchdogStatus::Ok, {}};
 }
 
-auto WatchdogEngine::threshold() const noexcept -> std::size_t { return threshold_; }
+auto WatchdogEngine::error_threshold() const noexcept -> std::size_t { return error_threshold_; }
+auto WatchdogEngine::success_threshold() const noexcept -> std::size_t { return success_threshold_; }
 auto WatchdogEngine::repeat_count() const noexcept -> std::size_t { return repeat_count_; }
 
 void WatchdogEngine::reset() noexcept

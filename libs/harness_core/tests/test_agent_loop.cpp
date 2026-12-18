@@ -967,12 +967,23 @@ TEST(AgentLoop, UntrackedFileChangesDiffTextAndResetsWatchdogCounter)
     EXPECT_EQ(r3.status, taipan::watchdog::WatchdogStatus::Ok);
     EXPECT_EQ(wd.repeat_count(), 1u);
 
-    // Control: the same engine fed 3 identical digests DOES fire StuckInLoop
-    // (proves the counter reset above was caused by the digest change).
+    // Control: the same engine fed 6 identical empty-error digests DOES fire
+    // StuckInLoop at the loose success threshold (read-only steps), while 3
+    // identical empty-error steps stay Ok (no false rollback over a
+    // compile-run-verify cycle).
     taipan::watchdog::WatchdogEngine same{3};
     EXPECT_EQ(same.record_step("", d1).status, taipan::watchdog::WatchdogStatus::Ok);
     EXPECT_EQ(same.record_step("", d1).status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(same.record_step("", d1).status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(same.record_step("", d1).status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(same.record_step("", d1).status, taipan::watchdog::WatchdogStatus::Ok);
     EXPECT_EQ(same.record_step("", d1).status, taipan::watchdog::WatchdogStatus::StuckInLoop);
+
+    // And the tight error path is untouched: 3 identical *failing* steps fire.
+    taipan::watchdog::WatchdogEngine err_path{3};
+    EXPECT_EQ(err_path.record_step("boom", d1).status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(err_path.record_step("boom", d1).status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(err_path.record_step("boom", d1).status, taipan::watchdog::WatchdogStatus::StuckInLoop);
 
     // The porcelain status the digest appends matches `git status --porcelain`.
     auto [scode, sout] = git_capture(repo, "status --porcelain");

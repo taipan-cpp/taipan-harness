@@ -80,9 +80,11 @@ void mount_harness(Context& ctx, const std::filesystem::path& repo_dir,
     ctx.subscribe<StepCompletedEvent>([&](const StepCompletedEvent& e) {
         if (e.error_text.empty()) std::cout << "[step] " << e.tool_name << " ok\n";
         else std::cout << "[step] " << e.tool_name << " error: " << e.error_text.substr(0, 220) << '\n';
+        std::fflush(stdout);   // AGENTS.md §3: each progress line lands in the terminal immediately
     });
     ctx.subscribe<WatchdogAlertEvent>([&](const WatchdogAlertEvent& e) {
         std::cout << "[watchdog] " << e.summary.substr(0, 220) << '\n';
+        std::fflush(stdout);
     });
 }
 
