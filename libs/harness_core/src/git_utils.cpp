@@ -61,11 +61,34 @@ namespace {
 
 } // namespace
 
+// The repo "is not empty" when HEAD exists (at least one commit) OR the
+// porcelain status itself reports entries (e.g. an untracked file in a
+// freshly init'd tree before the first commit). Either way untracked files
+// (`?? name`) then change the digest, so WatchdogEngine stops treating work
+// on new files as an identical repeated state (false StuckInLoop).
+[[nodiscard]] inline auto repo_is_not_empty(std::string_view repo_dir) -> bool
+{
+    auto [code, out] = git_capture(repo_dir, "rev-parse --quiet HEAD");
+    (void)out;
+    if (code == 0) return true;
+    auto [scode, sout] = git_capture(repo_dir, "status --porcelain");
+    (void)scode;
+    return !sout.empty();
+}
+
 auto diff_text(std::string_view repo_dir) -> std::string
 {
     if (repo_dir.empty()) return {};
     auto [code, out] = git_capture(repo_dir, "diff");
     (void)code;
+    if (repo_is_not_empty(repo_dir)) {
+        auto [scode, sout] = git_capture(repo_dir, "status --porcelain");
+        (void)scode;
+        if (!sout.empty()) {
+            if (!out.empty() && out.back() != '\n') out += '\n';
+            out += sout;
+        }
+    }
     return out;
 }
 

@@ -26,10 +26,12 @@ namespace taipan::harness {
 /// Emitted by AgentLoop after every tool step (success or error). `error_text`
 /// is empty on success (a different state resets the watchdog counter);
 /// `git_diff` is the current `git diff` of the repo (empty when clean);
-/// `wave_goal` carries the running wave's goal for the alert dump.
+/// `tool_name` is the executed tool (CLI live-progress feed); `wave_goal`
+/// carries the running wave's goal for the alert dump.
 struct StepCompletedEvent {
     std::string error_text;
     std::string git_diff;
+    std::string tool_name;
     std::string wave_goal;
 };
 

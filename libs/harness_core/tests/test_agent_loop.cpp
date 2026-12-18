@@ -22,12 +22,14 @@
 #include "taipan/harness/agent_loop.hpp"
 #include "taipan/harness/builtin_tools.hpp"
 #include "taipan/harness/context.hpp"
+#include "taipan/harness/git_utils.hpp"
 #include "taipan/harness/wave_queue.hpp"
 #include "taipan/harness/watchdog_plugin.hpp"
 #include "taipan/http1/server.hpp"
 #include "taipan/llm/llm_client.hpp"
 #include "taipan/llm/provider_config.hpp"
 #include "taipan/web/ports.hpp"
+#include "taipan/watchdog/watchdog.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -919,5 +921,67 @@ TEST(AgentLoop, OutgoingWireBodyIsStrictJson)
     }
 
     fs::remove_all(tmp, ec);
+}
+
+// --- 8. untracked file via write_file changes git_diff and resets the watchdog --
+// Regression guard for the false StuckInLoop (error="") when the agent only
+// creates new files: `git diff` is blind to untracked files, so diff_text
+// appends `git status --porcelain` for non-empty repos — the digest must
+// change per new file and WatchdogEngine::record_step must never fire.
+
+TEST(AgentLoop, UntrackedFileChangesDiffTextAndResetsWatchdogCounter)
+{
+    const fs::path repo = make_temp_repo();
+    write_file(repo, "seed.txt", "seed");
+    commit_all(repo, "seed");
+
+    // Clean tree: diff_text is empty (status --porcelain adds nothing).
+    EXPECT_TRUE(git::diff_text(repo.string()).empty());
+
+    auto diff_for = [&](std::string_view name, std::string_view content) -> std::string {
+        write_file(repo, name, content);
+        return git::diff_text(repo.string());
+    };
+
+    taipan::watchdog::WatchdogEngine wd{3};
+
+    const auto d1 = diff_for("untracked_a.txt", "a");
+    EXPECT_FALSE(d1.empty());
+    EXPECT_NE(d1.find("?? untracked_a.txt"), std::string::npos) << "diff_text: " << d1;
+    const auto r1 = wd.record_step("", d1);
+    EXPECT_EQ(r1.status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(wd.repeat_count(), 1u);
+
+    // A DIFFERENT untracked file => different digest => counter resets to 1.
+    const auto d2 = diff_for("untracked_b.txt", "b");
+    EXPECT_NE(d2.find("?? untracked_b.txt"), std::string::npos);
+    EXPECT_NE(d1, d2);
+    const auto r2 = wd.record_step("", d2);
+    EXPECT_EQ(r2.status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(wd.repeat_count(), 1u) << "state change must reset the counter";
+
+    // Third different file: still Ok — no StuckInLoop over 3 new-file steps.
+    const auto d3 = diff_for("untracked_c.txt", "c");
+    EXPECT_NE(d3.find("?? untracked_c.txt"), std::string::npos);
+    const auto r3 = wd.record_step("", d3);
+    EXPECT_EQ(r3.status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(wd.repeat_count(), 1u);
+
+    // Control: the same engine fed 3 identical digests DOES fire StuckInLoop
+    // (proves the counter reset above was caused by the digest change).
+    taipan::watchdog::WatchdogEngine same{3};
+    EXPECT_EQ(same.record_step("", d1).status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(same.record_step("", d1).status, taipan::watchdog::WatchdogStatus::Ok);
+    EXPECT_EQ(same.record_step("", d1).status, taipan::watchdog::WatchdogStatus::StuckInLoop);
+
+    // The porcelain status the digest appends matches `git status --porcelain`.
+    auto [scode, sout] = git_capture(repo, "status --porcelain");
+    (void)scode;
+    EXPECT_NE(sout.find("?? untracked_a.txt"), std::string::npos);
+    EXPECT_NE(sout.find("?? untracked_b.txt"), std::string::npos);
+    EXPECT_NE(sout.find("?? untracked_c.txt"), std::string::npos);
+
+    std::error_code ec;
+    fs::remove_all(repo, ec);
 }
 

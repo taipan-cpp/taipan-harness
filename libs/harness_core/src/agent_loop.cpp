@@ -154,12 +154,12 @@ auto AgentLoop::git_diff() const -> std::string
     return git::diff_text(cfg_.repo_dir);
 }
 
-void AgentLoop::record_step(std::string_view error_text)
+void AgentLoop::record_step(std::string_view tool_name, std::string_view error_text)
 {
     // Empty error_text == progress: the hash changes and the watchdog counter
     // resets (taipan::watchdog semantics). The diff rides the event so the
     // plugin and the escalation dump see the same working-tree state.
-    ctx_.bus().emit(StepCompletedEvent{std::string{error_text}, git_diff(), wave_goal_});
+    ctx_.bus().emit(StepCompletedEvent{std::string{error_text}, git_diff(), std::string{tool_name}, wave_goal_});
 }
 
 auto AgentLoop::handle_alerts() -> std::expected<void, std::string>
@@ -290,10 +290,10 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
             // tool conversation ("converting tool message: function not found").
             std::string tool_content;
             if (!r) {
-                record_step(r.error());
+                record_step(tc.name, r.error());
                 tool_content = "{\"error\":" + taipan::llm::escape_json_string(r.error()) + "}";
             } else {
-                record_step("");
+                record_step(tc.name, "");
                 tool_content = "{\"result\":" + taipan::llm::escape_json_string(r.value()) + "}";
             }
             // Both correlation fields ride on the tool role: "tool_call_id"

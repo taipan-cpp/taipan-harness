@@ -14,8 +14,13 @@
 
 namespace taipan::harness::git {
 
-// Captures stdout of `git -C repo_dir diff` (empty when clean or when git is
-// unavailable — never a giant log: the digest is capped by the watchdog).
+// Captures stdout of `git -C repo_dir diff` for the watchdog step digest;
+// when the repository is not empty (HEAD exists or the porcelain status has
+// entries) the `git status --porcelain` output is appended, so creating or
+// changing untracked files changes the digest and WatchdogEngine does not
+// mistake work on new files for a loop (StuckInLoop with error=""). Empty
+// when clean or when git is unavailable — never a giant log: the digest is
+// capped by the watchdog.
 [[nodiscard]] auto diff_text(std::string_view repo_dir) -> std::string;
 
 // `git add -A` + `git commit -q -m message`. True on a successful commit.

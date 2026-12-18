@@ -72,7 +72,7 @@ class AgentLoop {
     [[nodiscard]] auto post_architect(std::string_view user_text) -> std::expected<std::string, std::string>;
     [[nodiscard]] auto git_diff() const -> std::string;
     [[nodiscard]] auto handle_alerts() -> std::expected<void, std::string>;
-    void record_step(std::string_view error_text);
+    void record_step(std::string_view tool_name, std::string_view error_text);
 
     Context& ctx_;
     ToolExecutorRegistry& tools_;

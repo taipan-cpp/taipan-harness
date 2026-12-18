@@ -74,10 +74,12 @@ void mount_harness(Context& ctx, const std::filesystem::path& repo_dir,
     ctx.install(std::make_unique<McpClientPlugin>(cfg, config_path));
 
     // Live progress feed on the context bus (compact TUI vocabulary, AGENTS.md §3:
-    // no per-token chatter — one line per step / alert at most).
+    // no per-token chatter — one line per step / alert at most). The tool name
+    // rides StepCompletedEvent, so the CLI shows which tool ran and whether it
+    // succeeded before the final [commit] / [rollback] line.
     ctx.subscribe<StepCompletedEvent>([&](const StepCompletedEvent& e) {
-        if (e.error_text.empty()) std::cout << "[step] tool ok\n";
-        else std::cout << "[step] tool error: " << e.error_text.substr(0, 220) << '\n';
+        if (e.error_text.empty()) std::cout << "[step] " << e.tool_name << " ok\n";
+        else std::cout << "[step] " << e.tool_name << " error: " << e.error_text.substr(0, 220) << '\n';
     });
     ctx.subscribe<WatchdogAlertEvent>([&](const WatchdogAlertEvent& e) {
         std::cout << "[watchdog] " << e.summary.substr(0, 220) << '\n';
