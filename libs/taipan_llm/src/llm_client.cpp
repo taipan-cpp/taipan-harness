@@ -362,10 +362,30 @@ struct DialOutcome { int fd{-1}; std::string error; };
 }
 
 // --- request line + body builder ---------------------------------------------
+// GigaChat / Cloud.ru foundation-models gateways (foundation-models.api.cloud.ru)
+// validate the Chat Completions body strictly:
+//   * "stream":true together with a non-empty "tools" array is rejected with
+//     HTTP 422 — tool_calls come back as one plain JSON Chat Completion body;
+//   * "temperature" must reach the wire as a JSON number with a fractional
+//     part (an integral literal like 0 is a 422 on the strict shim);
+// the transport enforces BOTH regardless of the profile/config values, so a
+// bare taipan.json without stream:false can never 422 the first tool request.
+[[nodiscard]] inline auto json_float_literal(double v) -> std::string
+{
+    std::string s = std::to_string(v);
+    if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos)
+        s += ".0";
+    return s;
+}
+
 [[nodiscard]] auto build_request(const UrlParts& target, const ProviderProfile& profile,
                                  std::string_view messages_json, std::string_view api_key,
                                  bool via_proxy, std::string_view tools_json) -> std::string
 {
+    // Effective stream flag: forced off whenever the OpenAI tools array rides
+    // on the request (the Cloud.ru / GigaChat 422 shape for stream:true+tools).
+    const bool effective_stream = profile.stream && tools_json.empty();
+
     std::string req;
     // Request line: origin-form (RFC 9112 §3.2.2) — the Wave-4.1 proxy mode is
     // TRANSPARENT (the proxy forwards the plain request; the absolute-form
@@ -380,7 +400,7 @@ struct DialOutcome { int fd{-1}; std::string error; };
     // "stream":true + "tools" with HTTP 422 but returns tool_calls fine as one
     // plain JSON Chat Completion body (Content-Type: application/json). The
     // Accept header tells the peer which representation we can parse.
-    if (profile.stream) {
+    if (effective_stream) {
         req += "Accept: text/event-stream\r\n";
         req += "Cache-Control: no-cache\r\n";
     } else {
@@ -391,8 +411,10 @@ struct DialOutcome { int fd{-1}; std::string error; };
 
     std::string body = "{\"model\":";
     body += escape_json_string(profile.model);
-    body += ",\"stream\":" + std::string{profile.stream ? "true" : "false"};
-    body += ",\"temperature\":" + std::to_string(profile.temperature);
+    body += ",\"stream\":" + std::string{effective_stream ? "true" : "false"};
+    // Strict gateways 422 an integral temperature literal (0); always emit a
+    // JSON number with a fractional part (0.7 -> 0.700000, 0 -> 0.0).
+    body += ",\"temperature\":" + json_float_literal(profile.temperature);
     body += ",\"max_tokens\":" + std::to_string(profile.max_tokens);
     body += ",\"messages\":" + std::string{messages_json};
     if (!tools_json.empty()) {

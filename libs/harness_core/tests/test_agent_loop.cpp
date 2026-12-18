@@ -581,6 +581,16 @@ TEST(AgentLoop, PostStreamSendsToolsArrayToolChoiceAndToolCallId)
         EXPECT_NE(captured[i].find("\"name\":\"echo_tool\""), std::string::npos) << "turn " << i << " body: " << captured[i];
         EXPECT_NE(captured[i].find("\"description\":\"echoes its input back\""), std::string::npos)
             << "turn " << i << " body: " << captured[i];
+        // GigaChat / Cloud.ru 422 compat, enforced in the transport regardless
+        // of the profile's stream flag (the mock profile defaults stream:true):
+        // a non-empty tools array forces stream:false + a fractional-part
+        // temperature literal, the Accept header switches to application/json,
+        // and the wire body never carries a "system" role (the instruction
+        // context rides as the leading user message).
+        EXPECT_NE(captured[i].find("\"stream\":false"), std::string::npos) << "turn " << i << " body: " << captured[i];
+        EXPECT_EQ(captured[i].find("\"stream\":true"), std::string::npos) << "turn " << i << " body: " << captured[i];
+        EXPECT_NE(captured[i].find("\"temperature\":0.0"), std::string::npos) << "turn " << i << " body: " << captured[i];
+        EXPECT_EQ(captured[i].find("\"role\":\"system\""), std::string::npos) << "turn " << i << " body: " << captured[i];
     }
     // Turn 2's messages array must carry the tool result with tool_call_id.
     EXPECT_NE(captured[1].find("\"role\":\"tool\""), std::string::npos) << captured[1];

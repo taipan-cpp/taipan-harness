@@ -78,6 +78,11 @@ class LlmClient {
     // message JSON (Wave 4.2 builds it from ChatMessage structs).
     // `tools_json` (optional, OpenAI Function Calling) is sent verbatim as
     // the `tools` array plus `"tool_choice":"auto"` in the request body.
+    // Compatibility: whenever `tools_json` is non-empty the transport forces
+    // `"stream":false` and a fractional-part `"temperature"` literal — the
+    // Cloud.ru / GigaChat foundation-models shim 422s stream:true+tools and
+    // integral temperature literals — so the wire body passes with 200 and
+    // tool_calls come back as one plain JSON Chat Completion body.
     [[nodiscard]] auto post_stream(const ProviderProfile& profile,
                                    std::string_view messages_json,
                                    OnToken on_token = {},

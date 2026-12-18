@@ -1368,6 +1368,43 @@ TEST(LlmClientIntegration, NonStreamingRequestBodyCarriesStreamFalse)
     EXPECT_EQ(captured_head.find("Cache-Control: no-cache"), std::string::npos) << captured_head;
 }
 
+TEST(LlmClientIntegration, ToolsRequestForcesStreamFalseAndFloatTemperature)
+{
+    // The GigaChat / Cloud.ru foundation-models shim 422s the combination
+    // "stream":true + a non-empty "tools" array, and it also 422s an integral
+    // temperature literal ("temperature":0). The transport must therefore
+    // force stream:false whenever tools ride on the request — regardless of
+    // the profile's stream flag — and always serialize temperature as a JSON
+    // number with a fractional part (0.700000 / 0.0), never a bare integer.
+    const std::string body = R"json({"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]})json";
+    std::string captured_body;
+    std::string captured_head;
+    auto cap = make_raw_capture_server_json(body, captured_body, captured_head);
+    ASSERT_NE(cap.port, 0);
+
+    ProviderProfile prof;                       // stream defaults to true
+    prof.name = "worker";
+    prof.base_url = "http://127.0.0.1:" + std::to_string(cap.port) + "/v1/chat/completions";
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
+
+    LlmClient client;
+    const std::string tools = R"json([{"type":"function","function":{"name":"echo","description":"echo","parameters":{"type":"object","properties":{},"required":[]}}}])json";
+    auto res = client.post_stream(prof, R"json([{"role":"user","content":"ping"}])json",
+                                  [](std::string_view /*delta*/, bool /*finished*/) {}, tools);
+    if (cap.worker.joinable()) cap.worker.join();
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.error_text.empty()) << res.error_text;
+    EXPECT_NE(captured_body.find("\"stream\":false"), std::string::npos) << captured_body;
+    EXPECT_EQ(captured_body.find("\"stream\":true"), std::string::npos) << captured_body;
+    EXPECT_NE(captured_body.find("\"temperature\":0.0"), std::string::npos) << captured_body;
+    EXPECT_NE(captured_body.find("\"tools\":["), std::string::npos) << captured_body;
+    EXPECT_NE(captured_body.find("\"tool_choice\":\"auto\""), std::string::npos) << captured_body;
+    EXPECT_NE(captured_head.find("Accept: application/json"), std::string::npos) << captured_head;
+    EXPECT_EQ(captured_head.find("Accept: text/event-stream"), std::string::npos) << captured_head;
+    EXPECT_EQ(captured_head.find("Cache-Control: no-cache"), std::string::npos) << captured_head;
+}
+
 TEST(LlmClientIntegration, Http422ChunkedBodyTwoSendsReachesErrorText)
 {
     // Cloud.ru / GigaChat shape: the 422 body is `Transfer-Encoding: chunked`

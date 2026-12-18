@@ -41,7 +41,10 @@ struct ProviderProfile {
     std::int64_t max_tokens{4096};                      // response budget hint
     std::int64_t min_request_interval_ms{0};            // client-side RPM throttle (0 = off; 2500 ≈ 24 RPM)
     bool tls_verify_peer{true};                         // https:// peer verification (opt-out only for self-signed mocks)
-    bool stream{true};                                  // send "stream":true (SSE deltas); false => one plain JSON Chat Completion body (GigaChat tool_calls 422 workaround)
+    bool stream{true};                                  // send "stream":true (SSE deltas); false => one plain JSON Chat Completion body.
+                                                   // The transport (build_request) forces stream:false whenever a non-empty
+                                                   // "tools" array rides on the request: the Cloud.ru / GigaChat gateway
+                                                   // 422s "stream":true + "tools". A bare taipan.json needs no stream:false.
 };
 
 // Two independent profiles: `worker` (default pipeline) and `architect`

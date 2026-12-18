@@ -211,7 +211,11 @@ auto AgentLoop::run(std::string_view goal, std::string_view checkpoint_hash) -> 
     last_alert_ = {};
     history_.clear();
 
-    history_.push_back(taipan::llm::ChatMessage{"system", system_message(goal)});
+    // GigaChat / Cloud.ru foundation-models shim validates `role` strictly and
+    // 422s the OpenAI `system` role on the FIRST request (only user/assistant/
+    // tool survive the converter) — the instruction context rides verbatim as
+    // the leading `user` message so the wire body never carries `role:"system"`.
+    history_.push_back(taipan::llm::ChatMessage{"user", system_message(goal)});
     history_.push_back(taipan::llm::ChatMessage{"user", std::string{"Wave goal: "} + std::string{goal}});
 
     for (int turn = 0; turn < cfg_.max_turns; ++turn) {
