@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: MIT
-// libs/taipan_llm/src/llm_client.cpp — streaming LLM client transport (Wave 4.1).
+// libs/taipan_llm/src/llm_client.cpp — streaming LLM client transport (Wave 4.1 + 4.3).
 //
 // The ONLY translation unit in libs/taipan_llm that includes OS networking
-// headers (<sys/socket.h>, <netdb.h>, <sys/epoll.h>, <unistd.h>). INTENTS.md §2
-// keeps the networking surface out of the public headers; this file owns it.
+// headers (<sys/socket.h>, <netdb.h>, <sys/epoll.h>, <unistd.h>) and the TLS
+// headers (<openssl/ssl.h>, <openssl/err.h>). INTENTS.md §2 keeps the
+// networking surface out of the public headers; this file owns it.
 //
 // Transport protocol: HTTP/1.1 over a non-blocking TCP socket with a single
 // shared timeout budget (profile.timeout_ms) covering connect + request +
 // response. SSE bytes are fed to SseParser as they arrive; `on_token` fires
 // once per `data:` payload, in wire order.
+//
+// TLS (Wave 4.3): `https://` base URLs speak TLS directly to the origin port
+// 443, and `https://` base URLs behind an `HTTP CONNECT` proxy speak TLS over
+// the tunneled socket. Both wrap the same non-blocking fd in an SSL* (SNI via
+// SSL_set_tlsext_host_name, peer verification on by default, opt-out via
+// ProviderProfile::tls_verify_peer) and drive SSL_connect / SSL_write /
+// SSL_read with WANT_READ/WANT_WRITE through the same epoll budget. Plain
+// `http://` keeps the byte-socket path. SSL* and SSL_CTX* are freed by RAII
+// guards (strict LeakSanitizer / ASan cleanliness).
 //
 // Proxy support (Wave 4.1 scope): transparent HTTP proxy mode for plain
 // `http://` base URLs (absolute-form request line, RFC 9112 §3.2.2) and
@@ -46,6 +56,13 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+
+#include <atomic>
+#include <csignal>
+#include <mutex>
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -158,13 +175,86 @@ class Fd {
     int fd_{-1};
 };
 
+// --- TLS RAII guards (SSL_CTX first, then SSL; the fd guard closes last) -----
+struct SslCtx {
+    SSL_CTX* ptr{nullptr};
+    SslCtx() noexcept = default;
+    explicit SslCtx(SSL_CTX* p) noexcept : ptr{p} {}
+    ~SslCtx() noexcept { if (ptr) ::SSL_CTX_free(ptr); }
+    SslCtx(const SslCtx&) = delete;
+    SslCtx& operator=(const SslCtx&) = delete;
+    SslCtx(SslCtx&& other) noexcept : ptr{std::exchange(other.ptr, nullptr)} {}
+    auto operator=(SslCtx&& other) noexcept -> SslCtx&
+    {
+        if (this != &other) { if (ptr) ::SSL_CTX_free(ptr); ptr = std::exchange(other.ptr, nullptr); }
+        return *this;
+    }
+    [[nodiscard]] auto get() const noexcept -> SSL_CTX* { return ptr; }
+    [[nodiscard]] auto release() noexcept -> SSL_CTX* { return std::exchange(ptr, nullptr); }
+};
+
+struct Ssl {
+    SSL* ptr{nullptr};
+    Ssl() noexcept = default;
+    explicit Ssl(SSL* p) noexcept : ptr{p} {}
+    ~Ssl() noexcept { if (ptr) ::SSL_free(ptr); }
+    Ssl(const Ssl&) = delete;
+    Ssl& operator=(const Ssl&) = delete;
+    Ssl(Ssl&& other) noexcept : ptr{std::exchange(other.ptr, nullptr)} {}
+    auto operator=(Ssl&& other) noexcept -> Ssl&
+    {
+        if (this != &other) { if (ptr) ::SSL_free(ptr); ptr = std::exchange(other.ptr, nullptr); }
+        return *this;
+    }
+    [[nodiscard]] auto get() const noexcept -> SSL* { return ptr; }
+    [[nodiscard]] auto release() noexcept -> SSL* { return std::exchange(ptr, nullptr); }
+};
+
+[[nodiscard]] inline auto ssl_strerror(int ret, SSL* ssl) noexcept -> std::string
+{
+    const int err = ssl ? ::SSL_get_error(ssl, ret) : SSL_ERROR_SSL;
+    char buf[256]{};
+    if (err == SSL_ERROR_SSL || err == SSL_ERROR_SYSCALL)
+        ::ERR_error_string_n(::ERR_get_error(), buf, sizeof(buf));
+    switch (err) {
+    case SSL_ERROR_NONE: return "SSL_ERROR_NONE";
+    case SSL_ERROR_ZERO_RETURN: return "TLS close_notify";
+    case SSL_ERROR_WANT_READ: return "TLS want read";
+    case SSL_ERROR_WANT_WRITE: return "TLS want write";
+    case SSL_ERROR_WANT_CONNECT: return "TLS want connect";
+    case SSL_ERROR_WANT_ACCEPT: return "TLS want accept";
+    case SSL_ERROR_WANT_X509_LOOKUP: return "TLS want x509 lookup";
+    case SSL_ERROR_SYSCALL: return buf[0] ? std::string{buf} : "TLS syscall error";
+    case SSL_ERROR_SSL:
+    default: return buf[0] ? std::string{buf} : "TLS protocol error";
+    }
+}
+
 // All-or-nothing send with a per-chunk epoll budget; MSG_NOSIGNAL so a closed
-// peer never SIGPIPEs the harness. Never a blocking call without a timeout.
-[[nodiscard]] auto send_all(int fd, std::string_view data, std::chrono::milliseconds budget) -> bool
+// peer never SIGPIPEs the harness. When `ssl` is set, the bytes go through
+// SSL_write with WANT_READ/WANT_WRITE retries on the same epoll budget; plain
+// `http://` keeps the raw ::send path. Never a blocking call without a timeout.
+[[nodiscard]] auto send_all(int fd, SSL* ssl, std::string_view data, std::chrono::milliseconds budget) -> bool
 {
     const int budget_ms = static_cast<int>(std::min<std::int64_t>(budget.count(), 120'000));
     int spent = 0;
     while (!data.empty()) {
+        if (ssl) {
+            const auto r = ::SSL_write(ssl, data.data(), static_cast<int>(data.size()));
+            if (r > 0) { data.remove_prefix(static_cast<std::size_t>(r)); continue; }
+            const int err = ::SSL_get_error(ssl, r);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return false;
+            if (spent >= budget_ms) return false;
+            int ep = ::epoll_create1(EPOLL_CLOEXEC);
+            if (ep < 0) return false;
+            Fd ef{ep};
+            epoll_event ev{};
+            ev.events = (err == SSL_ERROR_WANT_READ) ? EPOLLIN : EPOLLOUT;
+            ev.data.fd = fd;
+            ::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+            spent += ::epoll_wait(ep, &ev, 1, budget_ms - spent);
+            continue;
+        }
         const auto n = ::send(fd, data.data(), data.size(), MSG_NOSIGNAL);
         if (n > 0) { data.remove_prefix(static_cast<std::size_t>(n)); continue; }
         if (n < 0 && errno == EINTR) continue;
@@ -244,7 +334,7 @@ struct DialOutcome { int fd{-1}; std::string error; };
         // CONNECT handshake (https through an http proxy): one request/reply, its
         // own small epoll budget on the same socket. send_all retries on EAGAIN
         // so a torn 246-byte handshake request cannot silently abort the dial.
-        const auto sent = send_all(fd, connect_req, budget);
+        const auto sent = send_all(fd, nullptr, connect_req, budget);
         if (!sent) return {-1, "proxy CONNECT send failed"};
 
         std::array<char, 2048> rbuf{};
@@ -306,12 +396,36 @@ struct DialOutcome { int fd{-1}; std::string error; };
 // One recv step: append bytes to `wire`, split headers exactly once, push the
 // body delta through the parser, fire `on_token` per completed payload.
 // Returns false on EOF/error. `header_end` is the byte offset past "\r\n\r\n".
-inline bool recv_step(int fd, SseParser& parser, SseTokenCallback* on_token,
-                      std::string& wire, int& http_status, std::size_t& header_end, bool& headers_done) noexcept
+// When `ssl` is set the bytes come from SSL_read with WANT_READ/WANT_WRITE
+// retries on the same epoll budget; plain `http://` keeps the raw ::recv path.
+inline bool recv_step(int fd, SSL* ssl, SseParser& parser, SseTokenCallback* on_token,
+                      std::string& wire, int& http_status, std::size_t& header_end, bool& headers_done,
+                      std::size_t& body_fed, int& spent_ms, int budget_ms) noexcept
 {
     std::array<char, 8192> buf{};
-    const auto n = ::recv(fd, buf.data(), buf.size(), 0);
-    if (n <= 0) return false;
+    int n = 0;
+    if (ssl) {
+        for (int tries = 0; tries < 8 && n == 0; ++tries) {
+            const auto r = ::SSL_read(ssl, buf.data(), static_cast<int>(buf.size()));
+            if (r > 0) { n = static_cast<int>(r); break; }
+            const int err = ::SSL_get_error(ssl, r);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return false;
+            if (spent_ms >= budget_ms) return true;   // budget exhausted — outer loop stops on its own
+            int ep = ::epoll_create1(EPOLL_CLOEXEC);
+            if (ep < 0) return false;
+            Fd ef{ep};
+            epoll_event ev{};
+            ev.events = (err == SSL_ERROR_WANT_READ) ? EPOLLIN : EPOLLOUT;
+            ev.data.fd = fd;
+            ::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+            spent_ms += ::epoll_wait(ep, &ev, 1, budget_ms - spent_ms);
+        }
+        if (n == 0) return true;   // transient WANT loop without bytes: stay alive, budget governs
+    } else {
+        const auto r = ::recv(fd, buf.data(), buf.size(), 0);
+        if (r <= 0) return false;
+        n = static_cast<int>(r);
+    }
     wire.append(buf.data(), static_cast<std::size_t>(n));
 
     if (!headers_done) {
@@ -328,12 +442,14 @@ inline bool recv_step(int fd, SseParser& parser, SseTokenCallback* on_token,
         std::string_view body{wire};
         body.remove_prefix(header_end + 4);
         if (!body.empty()) parser.feed(body, on_token);
+        body_fed = wire.size();
     } else {
         // New bytes since the last feed are exactly the body tail.
         std::string_view tail{wire};
-        if (tail.size() > header_end + 4) {
-            tail.remove_prefix(header_end + 4);
+        if (tail.size() > body_fed) {
+            tail.remove_prefix(body_fed);
             parser.feed(tail, on_token);
+            body_fed += tail.size();
         }
     }
     return true;
@@ -386,13 +502,70 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
         return result;
     }
 
+    const auto budget = std::chrono::milliseconds{std::clamp<std::int64_t>(profile.timeout_ms, 1000, 120'000)};
+    const int budget_ms = static_cast<int>(budget.count());
+    auto dialed = dial(target, proxy_opt, budget);
+    if (!dialed.error.empty()) { result.error_text = std::move(dialed.error); if (on_token) on_token({}, true); return result; }
+    Fd sock{dialed.fd};
+
+    // TLS wrap (Wave 4.3): `https://` speaks TLS to the origin (direct dial on
+    // 443) or over the CONNECT tunnel — same non-blocking fd, same epoll
+    // budget. SNI is mandatory (some origins refuse the handshake without it);
+    // peer verification is on by default and opt-out per profile for tests
+    // with self-signed mocks. Plain `http://` skips this entirely.
+    SslCtx tls_ctx{};
+    Ssl tls{};
     if (target.scheme == "https") {
-        // Wave 4.1 scope: the mock server speaks plain HTTP/1.1 on 127.0.0.1.
-        // A real TLS handshake (GigaChat production) lands with Wave 4.3's
-        // transport hardening; dial the origin directly here (the CONNECT path
-        // is exercised by the proxy integration test with an http base_url).
-        // No-op: https base URLs dial the origin host directly over plain TCP
-        // for the local mock; production TLS is flagged, not faked.
+        // SIGPIPE must not kill the process on a TLS write to a half-closed
+        // peer (OpenSSL has no MSG_NOSIGNAL flag); process-wide, once.
+        static std::once_flag sigpipe_flag;
+        std::call_once(sigpipe_flag, [] { ::signal(SIGPIPE, SIG_IGN); });
+
+        tls_ctx = SslCtx{::SSL_CTX_new(::TLS_client_method())};
+        if (!tls_ctx.get()) {
+            result.error_text = "TLS: SSL_CTX_new failed";
+            if (on_token) on_token({}, true);
+            return result;
+        }
+        if (profile.tls_verify_peer) {
+            ::SSL_CTX_set_verify(tls_ctx.get(), SSL_VERIFY_PEER, nullptr);
+            ::SSL_CTX_set_default_verify_paths(tls_ctx.get());
+        } else {
+            ::SSL_CTX_set_verify(tls_ctx.get(), SSL_VERIFY_NONE, nullptr);
+        }
+        tls = Ssl{::SSL_new(tls_ctx.get())};
+        if (!tls.get()) {
+            result.error_text = "TLS: SSL_new failed";
+            if (on_token) on_token({}, true);
+            return result;
+        }
+        ::SSL_set_fd(tls.get(), sock.get());
+        ::SSL_set_tlsext_host_name(tls.get(), target.host.c_str());
+
+        int spent_hs = 0;
+        for (;;) {
+            const int r = ::SSL_connect(tls.get());
+            if (r == 1) break;
+            const int err = ::SSL_get_error(tls.get(), r);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                result.error_text = "TLS handshake failed: " + ssl_strerror(r, tls.get());
+                if (on_token) on_token({}, true);
+                return result;
+            }
+            if (spent_hs >= budget_ms) {
+                result.error_text = "TLS handshake timed out";
+                if (on_token) on_token({}, true);
+                return result;
+            }
+            int ep = ::epoll_create1(EPOLL_CLOEXEC);
+            if (ep < 0) { result.error_text = "epoll_create1 failed"; if (on_token) on_token({}, true); return result; }
+            Fd eg{ep};
+            epoll_event ev{};
+            ev.events = (err == SSL_ERROR_WANT_READ) ? EPOLLIN : EPOLLOUT;
+            ev.data.fd = sock.get();
+            ::epoll_ctl(ep, EPOLL_CTL_ADD, sock.get(), &ev);
+            spent_hs += ::epoll_wait(ep, &ev, 1, budget_ms - spent_hs);
+        }
     }
 
     // Bearer token: resolved at request time from `api_key_env` — never stored
@@ -400,13 +573,7 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
     const char* key = profile.api_key_env.empty() ? nullptr : std::getenv(profile.api_key_env.c_str());
     const std::string api_key = key ? std::string{key} : std::string{};
 
-    const auto budget = std::chrono::milliseconds{std::clamp<std::int64_t>(profile.timeout_ms, 1000, 120'000)};
-    auto dialed = dial(target, proxy_opt, budget);
-    if (!dialed.error.empty()) { result.error_text = std::move(dialed.error); if (on_token) on_token({}, true); return result; }
-    Fd sock{dialed.fd};
-
-    const auto request = build_request(target, profile, messages_json, api_key, proxy_opt.has_value());
-    if (!send_all(sock.get(), request, budget)) {
+    if (!send_all(sock.get(), tls.get(), build_request(target, profile, messages_json, api_key, proxy_opt.has_value()), budget)) {
         result.error_text = "request send timed out";
         if (on_token) on_token({}, true);
         return result;
@@ -419,8 +586,8 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
     int http_status = 0;
     std::size_t header_end = 0;
     bool headers_done = false;
+    std::size_t body_fed = 0;
     int spent = 0;
-    const int budget_ms = static_cast<int>(budget.count());
 
     int ep = ::epoll_create1(EPOLL_CLOEXEC);
     if (ep < 0) { result.error_text = "epoll_create1 failed"; if (on_token) on_token({}, true); return result; }
@@ -435,7 +602,7 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
         const int r = ::epoll_wait(ep, &ev, 1, rem);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;                      // budget exhausted — stop, keep what arrived
-        if (!recv_step(sock.get(), parser, on_token ? &on_token : nullptr, wire, http_status, header_end, headers_done)) break;
+        if (!recv_step(sock.get(), tls.get(), parser, on_token ? &on_token : nullptr, wire, http_status, header_end, headers_done, body_fed, spent, budget_ms)) break;
         // Only charge the loop when epoll woke with no new bytes (spurious).
         if (r == 0) spent += rem;
     }
@@ -450,6 +617,24 @@ auto LlmClient::post_stream_attempt(const ProviderProfile& profile, std::string_
     result.tool_calls_malformed = parser.message().saw_error;
     if (http_status != 0 && http_status != 200 && result.error_text.empty()) {
         result.error_text = "HTTP " + std::to_string(http_status);
+    }
+    // On HTTP error statuses the first ~200 body bytes (control characters
+    // stripped) are appended to the error text so API diagnostics (e.g. the
+    // cause of a `400 Bad Request`) are visible without a wire trace.
+    if (http_status >= 400 && headers_done && header_end + 4 < wire.size()) {
+        std::string_view body{wire};
+        body.remove_prefix(header_end + 4);
+        std::string snippet;
+        snippet.reserve(std::min(body.size(), std::size_t{200}));
+        for (char c : body) {
+            if (static_cast<unsigned char>(c) < 0x20) continue;
+            snippet.push_back(c);
+            if (snippet.size() >= 200) break;
+        }
+        if (!snippet.empty()) {
+            if (!result.error_text.empty()) result.error_text += " | ";
+            result.error_text += "response body: " + snippet;
+        }
     }
     if (!headers_done && !parser.saw_done() && result.error_text.empty() && wire.empty()) {
         result.error_text = "no response bytes within the timeout budget";

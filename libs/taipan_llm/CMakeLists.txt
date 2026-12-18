@@ -19,6 +19,9 @@ target_include_directories(taipan_llm PUBLIC
 
 target_link_libraries(taipan_llm PUBLIC taipan::codec taipan::core taipan::io::epoll)
 
+find_package(OpenSSL REQUIRED)
+target_link_libraries(taipan_llm PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+
 target_compile_features(taipan_llm PUBLIC cxx_std_26)
 set_target_properties(taipan_llm PROPERTIES CXX_EXTENSIONS OFF)
 

@@ -51,6 +51,10 @@
 
 #include <gtest/gtest.h>
 
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
 using namespace taipan::llm;
 using namespace std::chrono_literals;
 
@@ -316,7 +320,7 @@ TEST(LlmClientIntegration, DirectMockServerStreamingToolCalls)
     ProviderProfile prof;
     prof.name = "worker";
     prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
-    prof.model = "mock-1"; prof.timeout_ms = 5000; prof.temperature = 0; prof.max_tokens = 16;
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
 
     std::vector<std::string> tokens;
     int finished_cb = 0;
@@ -355,7 +359,7 @@ TEST(LlmClientIntegration, TransparentHttpProxyPath)
     prof.name = "worker";
     prof.base_url = "http://127.0.0.1:9999/v1/chat/completions";
     prof.proxy_url = "http://127.0.0.1:" + std::to_string(proxy_ms.port);
-    prof.model = "mock-1"; prof.timeout_ms = 5000; prof.temperature = 0; prof.max_tokens = 8;
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 8;
 
     // HarnessConfig overlay is NOT consulted when per-profile proxy_url is set.
     HarnessConfig cfg{}; cfg.proxy_url = "http://nope:1";
@@ -384,7 +388,7 @@ TEST(LlmClientIntegration, FailFastOnWireAndSocks5OutOfScope)
     ProviderProfile prof;
     prof.name = "worker";
     prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
-    prof.model = "mock-1"; prof.timeout_ms = 5000; prof.temperature = 0; prof.max_tokens = 16;
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 16;
 
     LlmClient client;
     auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
@@ -461,9 +465,11 @@ TEST(LlmClientIntegration, ConnectTunnelHandshakeThroughProxy)
     ::close(listen_fd);
 
     EXPECT_TRUE(handled.load()) << "CONNECT handshake was not performed";
-    // Tunnel established; no bytes beyond it, so post_stream reports the
-    // budget expiry (expected), not a crash or a mis-dial to the origin.
-    EXPECT_NE(res.error_text.find("no response bytes within the timeout budget"), std::string::npos);
+    // A successful CONNECT tunnel is immediately wrapped in TLS by the https
+    // client (Wave 4.3). The raw mock proxy never speaks TLS, so the attempt
+    // must fail with a typed TLS error — not a crash and not a mis-dial to
+    // the origin (the mock proxy is 127.0.0.1:<proxy_port>, never the origin).
+    EXPECT_NE(res.error_text.find("TLS"), std::string::npos) << res.error_text;
 }
 // --- Wave 4.3: client-side RPM throttle (min_request_interval_ms) ----------------
 
@@ -532,7 +538,7 @@ TEST(LlmClientIntegration, MinRequestIntervalGatesConsecutivePosts)
     taipan::llm::ProviderProfile prof;
     prof.name = "throttled";
     prof.base_url = "http://127.0.0.1:" + std::to_string(ms.port) + "/v1/chat/completions";
-    prof.model = "mock-1"; prof.timeout_ms = 5000; prof.temperature = 0; prof.max_tokens = 4;
+    prof.model = "mock-1"; prof.timeout_ms = 2500; prof.temperature = 0; prof.max_tokens = 4;
     prof.min_request_interval_ms = 350;
 
     taipan::llm::LlmClient client;
@@ -571,4 +577,257 @@ TEST(LlmClientIntegration, Http429GetsExponentialBackoffRetries)
     EXPECT_EQ(script->calls.load(), 3);
     EXPECT_EQ(res.http_status, 200);
     EXPECT_EQ(res.assistant.content, "after-429");
+}
+
+// --- 5. in-memory self-signed cert (no disk, no openssl CLI) -------------------
+// Wave 4.3 HTTPS mock: a TLS server on 127.0.0.1:port 0 with a self-signed
+// cert generated purely through the OpenSSL API; the client connects with
+// ProviderProfile::tls_verify_peer = false (the only sanctioned opt-out,
+// exercised by this test path) and speaks real TLS over the non-blocking fd.
+
+namespace {
+
+struct SslCtxDeleter {
+    void operator()(SSL_CTX* p) const noexcept { if (p) ::SSL_CTX_free(p); }
+};
+struct SslDeleter {
+    void operator()(SSL* p) const noexcept { if (p) ::SSL_free(p); }
+};
+struct EvpPkeyDeleter {
+    void operator()(EVP_PKEY* p) const noexcept { if (p) ::EVP_PKEY_free(p); }
+};
+struct X509Deleter {
+    void operator()(X509* p) const noexcept { if (p) ::X509_free(p); }
+};
+struct EvpPkeyCtxDeleter {
+    void operator()(EVP_PKEY_CTX* p) const noexcept { if (p) ::EVP_PKEY_CTX_free(p); }
+};
+
+using SslCtxPtr = std::unique_ptr<SSL_CTX, SslCtxDeleter>;
+using SslPtr = std::unique_ptr<SSL, SslDeleter>;
+using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
+using X509Ptr = std::unique_ptr<X509, X509Deleter>;
+using EvpPkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, EvpPkeyCtxDeleter>;
+
+struct SelfSignedCert {
+    EvpPkeyPtr key;
+    X509Ptr cert;
+};
+
+[[nodiscard]] static auto make_self_signed_cert() -> SelfSignedCert
+{
+    SelfSignedCert out;
+    EvpPkeyCtxPtr kctx{::EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr)};
+    if (!kctx) return out;
+    if (::EVP_PKEY_keygen_init(kctx.get()) <= 0) return out;
+    ::EVP_PKEY_CTX_set_rsa_keygen_bits(kctx.get(), 2048);
+    EVP_PKEY* pkey = nullptr;
+    if (::EVP_PKEY_keygen(kctx.get(), &pkey) <= 0 || !pkey) return out;
+    out.key.reset(pkey);
+
+    out.cert.reset(::X509_new());
+    if (!out.cert) return out;
+    ::X509_set_version(out.cert.get(), 2);
+    ::ASN1_INTEGER_set(::X509_get_serialNumber(out.cert.get()), 1);
+    ::X509_gmtime_adj(::X509_get_notBefore(out.cert.get()), 0);
+    ::X509_gmtime_adj(::X509_get_notAfter(out.cert.get()), 3600);
+    ::X509_set_pubkey(out.cert.get(), out.key.get());
+    X509_NAME* name = ::X509_get_subject_name(out.cert.get());
+    ::X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                 reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
+    ::X509_set_issuer_name(out.cert.get(), name);
+    if (::X509_sign(out.cert.get(), out.key.get(), ::EVP_sha256()) <= 0) {
+        out.cert.reset();
+        out.key.reset();
+    }
+    return out;
+}
+
+[[nodiscard]] static constexpr auto reason_phrase(int status) noexcept -> const char*
+{
+    switch (status) {
+    case 200: return "OK";
+    case 400: return "Bad Request";
+    case 500: return "Internal Server Error";
+    default: return "Status";
+    }
+}
+
+struct HttpsMock {
+    SslCtxPtr ctx;
+    std::atomic<int> listen_fd{-1};
+    std::uint16_t port{0};
+    std::atomic<bool> stop{false};
+    std::thread worker;
+
+    HttpsMock() noexcept = default;
+    ~HttpsMock()
+    {
+        stop.store(true, std::memory_order_release);
+        const int fd = listen_fd.exchange(-1, std::memory_order_acq_rel);
+        if (fd >= 0) ::close(fd);
+        if (worker.joinable()) worker.join();
+    }
+    HttpsMock(const HttpsMock&) = delete;
+    HttpsMock& operator=(const HttpsMock&) = delete;
+    HttpsMock(HttpsMock&&) = delete;
+    HttpsMock& operator=(HttpsMock&&) = delete;
+};
+
+[[nodiscard]] static auto make_https_mock(const std::string& sse, int status = 200) -> std::unique_ptr<HttpsMock>
+{
+    auto ms = std::make_unique<HttpsMock>();
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) throw std::runtime_error("https mock: socket() failed");
+    const int on = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(fd);
+        throw std::runtime_error("https mock: bind() failed");
+    }
+    socklen_t addr_len = sizeof(addr);
+    ::getsockname(fd, reinterpret_cast<struct sockaddr*>(&addr), &addr_len);
+    ms->port = ::ntohs(addr.sin_port);
+    if (::listen(fd, 4) < 0) {
+        ::close(fd);
+        throw std::runtime_error("https mock: listen() failed");
+    }
+    struct timeval rt {};
+    rt.tv_usec = 150'000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rt, sizeof(rt));
+    ms->listen_fd.store(fd, std::memory_order_release);
+
+    ms->ctx.reset(::SSL_CTX_new(::TLS_server_method()));
+    if (!ms->ctx) {
+        ::close(fd);
+        throw std::runtime_error("https mock: SSL_CTX_new failed");
+    }
+    auto cert = make_self_signed_cert();
+    if (!cert.cert || !cert.key) {
+        ::close(fd);
+        throw std::runtime_error("https mock: self-signed cert generation failed");
+    }
+    if (::SSL_CTX_use_certificate(ms->ctx.get(), cert.cert.get()) <= 0 ||
+        ::SSL_CTX_use_PrivateKey(ms->ctx.get(), cert.key.get()) <= 0) {
+        ::close(fd);
+        throw std::runtime_error("https mock: SSL_CTX_use_certificate/PrivateKey failed");
+    }
+
+    ms->worker = std::thread{[fd, ctx = ms->ctx.get(), sse, status, &stop = ms->stop] {
+        struct ListenGuard {
+            int fd;
+            ~ListenGuard() noexcept { if (fd >= 0) ::close(fd); }
+        } lg{fd};
+        while (!stop.load(std::memory_order_acquire)) {
+            struct sockaddr_in c {};
+            socklen_t clen = sizeof(c);
+            const int cfd = ::accept4(fd, reinterpret_cast<struct sockaddr*>(&c), &clen, SOCK_CLOEXEC);
+            if (cfd < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                break;
+            }
+            std::thread{[cfd, ctx, sse, status] {
+                struct ConnGuard {
+                    int fd;
+                    ~ConnGuard() noexcept { if (fd >= 0) ::close(fd); }
+                } cg{cfd};
+                std::unique_ptr<SSL, SslDeleter> ssl{::SSL_new(ctx)};
+                if (!ssl) return;
+                ::SSL_set_fd(ssl.get(), cfd);
+                if (::SSL_accept(ssl.get()) <= 0) return;
+                char buf[4096];
+                std::string req;
+                struct timeval tv {};
+                tv.tv_sec = 1;
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                for (;;) {
+                    const int n = ::SSL_read(ssl.get(), buf, sizeof(buf));
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<std::size_t>(n));
+                    if (req.find("\r\n\r\n") != std::string::npos) break;
+                }
+                const std::string body = sse;
+                std::string head = "HTTP/1.1 " + std::to_string(status) + " " + reason_phrase(status) +
+                                   "\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                   "Connection: close\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\n\r\n";
+                const std::string resp = head + body;
+                for (int sent = 0; sent < static_cast<int>(resp.size()); ) {
+                    const int r = ::SSL_write(ssl.get(), resp.data() + sent, static_cast<int>(resp.size()) - sent);
+                    if (r <= 0) break;
+                    sent += r;
+                }
+            }}.detach();
+        }
+    }};
+    return ms;
+}
+
+} // namespace
+
+TEST(LlmClientIntegration, HttpsMockServerStreamingToolCalls)
+{
+    const std::string sse = openai_sse({
+        R"({"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"id":"call_7","function":{"name":"run_comm","arguments":"{\"cmd\":\"x\"}"}}]}}]})",
+    });
+    auto ms = make_https_mock(sse);
+    ASSERT_NE(ms->port, 0);
+
+    taipan::llm::ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "https://127.0.0.1:" + std::to_string(ms->port) + "/v1/chat/completions";
+    prof.model = "mock-1";
+    prof.timeout_ms = 2500;
+    prof.temperature = 0;
+    prof.max_tokens = 16;
+    prof.tls_verify_peer = false;   // self-signed mock cert: the only sanctioned opt-out
+
+    std::vector<std::string> tokens;
+    int finished_cb = 0;
+    taipan::llm::LlmClient client;
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])",
+                                  [&](std::string_view delta, bool finished) {
+                                      if (!delta.empty()) tokens.push_back(std::string{delta});
+                                      if (finished) ++finished_cb;
+                                  });
+
+    EXPECT_EQ(res.http_status, 200);
+    EXPECT_TRUE(res.error_text.empty()) << res.error_text;
+    EXPECT_EQ(res.assistant.content, "ok");
+    ASSERT_EQ(res.assistant.tool_calls.size(), 1u);
+    EXPECT_EQ(res.assistant.tool_calls[0].id, "call_7");
+    EXPECT_EQ(res.assistant.tool_calls[0].name, "run_comm");
+    EXPECT_EQ(res.assistant.tool_calls[0].arguments_json, R"({"cmd":"x"})");
+    EXPECT_FALSE(res.assistant.tool_calls[0].malformed_json);
+    EXPECT_FALSE(res.tool_calls_malformed);
+    EXPECT_GT(tokens.size(), 0u);         // on_token fired per data payload, in wire order
+    EXPECT_EQ(finished_cb, 1);            // terminal callback exactly once
+}
+
+TEST(LlmClientIntegration, HttpsMockServer400BodyReachesErrorText)
+{
+    const std::string body = R"({"error":{"message":"bad request cause","type":"invalid_request"}})";
+    auto ms = make_https_mock(body, 400);
+    ASSERT_NE(ms->port, 0);
+
+    taipan::llm::ProviderProfile prof;
+    prof.name = "worker";
+    prof.base_url = "https://127.0.0.1:" + std::to_string(ms->port) + "/v1/chat/completions";
+    prof.model = "mock-1";
+    prof.timeout_ms = 2500;
+    prof.temperature = 0;
+    prof.max_tokens = 4;
+    prof.tls_verify_peer = false;
+
+    taipan::llm::LlmClient client;
+    auto res = client.post_stream(prof, R"([{"role":"user","content":"ping"}])", {});
+
+    EXPECT_EQ(res.http_status, 400);
+    EXPECT_NE(res.error_text.find("HTTP 400"), std::string::npos) << res.error_text;
+    // The first ~200 body bytes (control chars stripped) surface in error_text.
+    EXPECT_NE(res.error_text.find("bad request cause"), std::string::npos) << res.error_text;
 }

@@ -40,6 +40,7 @@ struct ProviderProfile {
     double temperature{0.7};                            // body field (kept even when 0 — explicit)
     std::int64_t max_tokens{4096};                      // response budget hint
     std::int64_t min_request_interval_ms{0};            // client-side RPM throttle (0 = off; 2500 ≈ 24 RPM)
+    bool tls_verify_peer{true};                         // https:// peer verification (opt-out only for self-signed mocks)
 };
 
 // Two independent profiles: `worker` (default pipeline) and `architect`
@@ -215,6 +216,13 @@ struct RawObject {
     return std::nullopt;
 }
 
+[[nodiscard]] inline auto as_bool(std::string_view raw) noexcept -> std::optional<bool>
+{
+    if (raw == "true") return true;
+    if (raw == "false") return false;
+    return std::nullopt;
+}
+
 [[nodiscard]] inline auto expect_string(std::string_view raw, std::string_view field) -> std::expected<std::string, ConfigError>
 {
     auto u = unquote(raw);
@@ -252,6 +260,7 @@ struct RawObject {
     if (auto v = obj["temperature"]; !v.empty()) { if (auto d = detail::as_double(v)) p.temperature = *d; }
     if (auto v = obj["max_tokens"]; !v.empty()) { if (auto n = detail::as_int64(v)) p.max_tokens = *n; }
     if (auto v = obj["min_request_interval_ms"]; !v.empty()) { if (auto n = detail::as_int64(v)) p.min_request_interval_ms = *n; }
+    if (auto v = obj["tls_verify_peer"]; !v.empty()) { if (auto b = detail::as_bool(v)) p.tls_verify_peer = *b; }
     return p;
 }
 
@@ -318,7 +327,8 @@ struct RawObject {
            ",\"timeout_ms\":" + std::to_string(p.timeout_ms) +
            ",\"temperature\":" + std::to_string(p.temperature) +
            ",\"max_tokens\":" + std::to_string(p.max_tokens) +
-           ",\"min_request_interval_ms\":" + std::to_string(p.min_request_interval_ms) + "}";
+           ",\"min_request_interval_ms\":" + std::to_string(p.min_request_interval_ms) +
+           ",\"tls_verify_peer\":" + (p.tls_verify_peer ? "true" : "false") + "}";
 }
 
 [[nodiscard]] inline auto harness_config_to_json(const HarnessConfig& c) -> std::string
