@@ -1,7 +1,8 @@
 {
   "worker": {"name": "worker", "base_url": "http://127.0.0.1:8080/v1/chat/completions", "api_key_env": "TAIPAN_WORKER_TOKEN", "model": "taipan-worker", "proxy_url": "", "timeout_ms": 30000, "temperature": 0.3, "max_tokens": 4096, "min_request_interval_ms": 2500, "stream": false},
-  "architect": {"name": "architect", "base_url": "http://127.0.0.1:8081/v1/chat/completions", "api_key_env": "TAIPAN_ARCHITECT_TOKEN", "model": "taipan-architect", "proxy_url": "", "timeout_ms": 60000, "temperature": 0.7, "max_tokens": 8192, "min_request_interval_ms": 2500, "stream": false},
+  "architect": {"name": "architect", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "api_key_env": "GEMINI_API_KEY", "model": "gemini-2.5-flash", "proxy_url": "", "timeout_ms": 60000, "temperature": 0.7, "max_tokens": 8192, "min_request_interval_ms": 2500, "stream": false},
   "proxy_url": "",
+  "max_turns": 32,
   "mcp_servers": [
     {"name": "realworld_mcp_server", "transport": "stdio", "command": "./examples/realworld_mcp_server/realworld_mcp_server", "args": ["--stdio"], "url": "", "timeout_ms": 30000}
   ]

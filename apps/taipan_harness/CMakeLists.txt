@@ -22,3 +22,8 @@ set_target_properties(taipan_harness PROPERTIES
 )
 
 install(TARGETS taipan_harness RUNTIME DESTINATION bin)
+
+# Short alias `tpn` -> `taipan_harness`, created only at `cmake --install`
+# time (kept out of the build tree and out of git; DESTDIR-safe).
+install(CODE "execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink taipan_harness \$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/tpn RESULT_VARIABLE _tpn_symlink_rc)")
+install(CODE "if(NOT _tpn_symlink_rc STREQUAL \"0\")\n  message(WARNING \"install: symlink tpn -> taipan_harness not created (\${_tpn_symlink_rc})\")\nendif()")

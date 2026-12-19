@@ -1,0 +1,67 @@
+name: AI Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+jobs:
+  gemini-review:
+    # Run for internal PRs (head repo == this repo) or when the `ai-review`
+    # label is attached. Fork PRs get no secrets, so a missing key exits 0.
+    if: github.event.pull_request.head.repo.full_name == github.repository || contains(github.event.pull_request.labels.*.name, 'ai-review')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build Gemini review payload (git diff + AGENTS.md + INTENTS.md)
+        id: payload
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "GEMINI_API_KEY secret is not set; skipping AI review." >&2
+            exit 0
+          fi
+          BASE=${{ github.event.pull_request.base.sha }}
+          HEAD=${{ github.event.pull_request.head.sha }}
+          DIFF=$(git diff "$BASE"...HEAD 2>/dev/null || git diff "$BASE" HEAD)
+          jq -n --arg model "gemini-2.5-flash" \
+              --arg diff "$DIFF" \
+              --arg agents "$(cat AGENTS.md)" \
+              --arg intents "$(cat INTENTS.md)" \
+              '{model: $model, messages: [{role: "system", content: "You are a strict C++26 code reviewer for the taipan-harness repository. Check the diff against AGENTS.md and INTENTS.md rules: SDK layer isolation, no test stdout redirected to disk, posix_spawnp/kill(-pgid) child safety, WaveQueue commit/rollback semantics, and English-only public docs. Be concise; list concrete file:line findings or say \"LGTM\"."}, {role: "user", content: ("Review this pull request.\n\n## git diff\n```\n" + $diff + "\n```\n\n## AGENTS.md\n```\n" + $agents + "\n```\n\n## INTENTS.md\n```\n" + $intents + "\n```")}]}' \
+            > /tmp/review-payload.json
+
+      - name: Post review comment via gh pr comment
+        if: always() && steps.payload.outcome == 'success'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "GEMINI_API_KEY secret is not set; skipping AI review." >&2
+            exit 0
+          fi
+          HTTP_CODE=$(curl -s -o /tmp/review-response.json -w "%{http_code}" \
+            -X POST "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" \
+            -H "Authorization: Bearer $GEMINI_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/review-payload.json)
+          if [ "$HTTP_CODE" = "429" ]; then
+            echo "Gemini review rate-limited (HTTP 429); skipping softly." >&2
+            exit 0
+          fi
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "Gemini review failed with HTTP $HTTP_CODE; skipping softly." >&2
+            exit 0
+          fi
+          REVIEW=$(jq -r '.choices[0].message.content // empty' /tmp/review-response.json)
+          if [ -z "$REVIEW" ]; then
+            echo "Gemini returned an empty review body; skipping comment." >&2
+            exit 0
+          fi
+          gh pr comment "${{ github.event.pull_request.html_url }}" --body "$REVIEW"

@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest a new feature or improvement for taipan-harness
+title: "[feature] <short description>"
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Describe the problem you are trying to solve
+        and how taipan-harness could solve it.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is missing or painful today? Which Wave (profiles/delegate_to, parallel git worktrees, /dev/shm quota limiter, night-shift scheduler, kqueue/IOCP adapters) does this relate to?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should the feature work? Pseudocode, config shape, or CLI flag ideas are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds you use today, or other designs you rejected?
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CLI / REPL
+        - AgentLoop / WaveQueue
+        - MCP client plugin
+        - taipan::mcp / taipan::llm / taipan::watchdog SDK
+        - harness_core microkernel
+        - CI / tests / docs
+    validations:
+      required: true
