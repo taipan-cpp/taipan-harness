@@ -20,7 +20,7 @@ jobs:
             g++-16 cmake ninja-build git libssl-dev libgtest-dev googletest ca-certificates
 
       - name: Configure
-        run: cmake --preset default -DFETCHCONTENT_SOURCE_DIR_TAIPAN=
+        run: cmake --preset default -DCMAKE_C_COMPILER=gcc-16 -DFETCHCONTENT_SOURCE_DIR_TAIPAN=
 
       - name: Build
         run: cmake --build build -j 4
