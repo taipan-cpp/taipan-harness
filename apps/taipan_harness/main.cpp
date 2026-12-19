@@ -78,7 +78,7 @@ void mount_harness(Context& ctx, const std::filesystem::path& repo_dir,
 }
 
 [[nodiscard]] auto run_one_wave(Context& ctx, ToolExecutorRegistry& reg, AppConfig& cfg,
-                                const std::filesystem::path& repo_dir, std::string_view goal, bool verbose) -> bool
+                                const std::filesystem::path& repo_dir, std::string_view goal, int max_turns, bool verbose) -> bool
 {
     // Live progress feed (compact TUI vocabulary, AGENTS.md §3: no per-token
     // chatter — one line per step / alert at most). The tool name rides
@@ -122,7 +122,7 @@ void mount_harness(Context& ctx, const std::filesystem::path& repo_dir,
                         std::cout << "[watchdog] " << e.summary.substr(0, 220) << '\n';
                         std::fflush(stdout);
                     }};
-    auto result = queue.run(cfg.profiles, reg, 16, verbose);
+    auto result = queue.run(cfg.profiles, reg, max_turns, verbose);
     if (!result) {
         std::cout << "[rollback] wave aborted: " << result.error().substr(0, 400) << '\n';
         return false;
@@ -140,6 +140,7 @@ auto main(int argc, char* argv[]) -> int
     std::optional<std::string> wave_text;
     std::filesystem::path repo_dir = std::filesystem::current_path();
     bool verbose = false;
+    std::optional<std::int64_t> cli_max_turns;
 
     for (std::size_t i = 1; i < args.size(); ++i) {
         const std::string_view arg = args[i];
@@ -149,12 +150,15 @@ auto main(int argc, char* argv[]) -> int
             wave_text = args[++i];
         } else if (arg == "--repo" && i + 1 < args.size()) {
             repo_dir = args[++i];
+        } else if (arg == "--max-turns" && i + 1 < args.size()) {
+            cli_max_turns = std::stoll(args[++i]);
         } else if (arg == "--verbose") {
             verbose = true;
         } else if (arg == "--help") {
             std::cout << "taipan_harness (Wave 4.3): --config <path> (default taipan.json)\n"
                       << "  --wave \"<task>\"     single wave via WaveQueue (auto commit/rollback)\n"
                       << "  --repo <dir>         git working tree (default: cwd)\n"
+                      << "  --max-turns <N>      per-wave AgentLoop budget (default: taipan.json max_turns / 32)\n"
                       << "  --verbose            print tool-call arguments previews and architect escalation hints\n"
                       << "  no --wave            REPL: one wave goal per stdin line (exit/quit)\n";
             return EXIT_SUCCESS;
@@ -165,6 +169,8 @@ auto main(int argc, char* argv[]) -> int
     auto cfg_opt = load_app_config(config_path);
     if (!cfg_opt) return EXIT_FAILURE;
     AppConfig& cfg = *cfg_opt;
+    // Priority: CLI --max-turns > taipan.json max_turns > built-in default 32.
+    const int max_turns = cli_max_turns ? static_cast<int>(*cli_max_turns) : static_cast<int>(cfg.max_turns);
 
     auto tools = std::make_unique<BuiltinToolsPlugin>(repo_dir.string());
 
@@ -174,7 +180,7 @@ auto main(int argc, char* argv[]) -> int
     mount_harness(ctx, repo_dir, cfg, config_path.string());
 
     if (wave_text) {
-        const bool ok = run_one_wave(ctx, *reg, cfg, repo_dir, *wave_text, verbose);
+        const bool ok = run_one_wave(ctx, *reg, cfg, repo_dir, *wave_text, max_turns, verbose);
         std::cout << "[diff]\n" << print_diff_brief(repo_dir.string()) << '\n';
         ctx.dispose();
         return ok ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -187,7 +193,7 @@ auto main(int argc, char* argv[]) -> int
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
         if (line == "exit" || line == "quit") break;
-        const bool ok = run_one_wave(ctx, *reg, cfg, repo_dir, line, verbose);
+        const bool ok = run_one_wave(ctx, *reg, cfg, repo_dir, line, max_turns, verbose);
         std::cout << "[diff]\n" << print_diff_brief(repo_dir.string()) << '\n';
         if (!ok) std::cout << "(wave failed — rolled back to the wave checkpoint)\n";
     }

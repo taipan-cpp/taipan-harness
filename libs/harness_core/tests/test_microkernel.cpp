@@ -16,6 +16,7 @@
 
 #include "taipan/harness/context.hpp"
 #include "taipan/harness/builtin_tools.hpp"
+#include "taipan/harness/app_config.hpp"
 
 #include <gtest/gtest.h>
 
@@ -320,6 +321,45 @@ TEST_F(MicrokernelTest, run_command_nonzero_exit_code_is_error)
     auto ok = reg.call("run_command", R"({"command":"bash -c 'exit 0'","timeout_ms":5000})");
     ASSERT_TRUE(ok) << ok.error();
     EXPECT_NE(ok->find("exit_code=0"), std::string::npos);
+}
+
+// --- 14. taipan.json max_turns round-trips and top-level key lookup is --------
+// structural (external review findings #1 and #3). A nested "name" inside an
+// mcp_servers[0] arguments object appears BEFORE the top-level keys by bytes;
+// parse_app_config must still bind `name`/`timeout_ms` at the top level of the
+// server object, and max_turns must survive parse -> serialize -> parse.
+
+TEST(AppConfig, MaxTurnsRoundTripsAndNestedKeysDoNotShadowTopLevel)
+{
+    // Nested "name" (first by bytes) inside the server object's arguments must
+    // not shadow the server's top-level name — server.name stays "demo".
+    const std::string doc =
+        R"({"max_turns":42,"mcp_servers":[{"name":"demo","transport":"stdio","command":"demo_server","args":["--flag"],)"
+        R"("url":"","timeout_ms":30000,"arguments":{"name":"shadow-name","arguments":{"name":"deep"}}}]})";
+    const auto cfg = parse_app_config(doc);
+    ASSERT_TRUE(cfg) << "parse_app_config rejected the document: " << cfg.error().detail;
+    EXPECT_EQ(cfg->max_turns, 42) << "max_turns from taipan.json must reach AppConfig";
+    ASSERT_EQ(cfg->mcp_servers.size(), 1u);
+    EXPECT_EQ(cfg->mcp_servers[0].name, "demo") << "top-level server name must win over nested arguments.name";
+    EXPECT_EQ(cfg->mcp_servers[0].timeout_ms, 30000);
+    EXPECT_EQ(cfg->mcp_servers[0].args.size(), 1u);
+    EXPECT_EQ(cfg->mcp_servers[0].args[0], "--flag");
+
+    // Round-trip: serialize -> parse preserves max_turns (no silent drop to 32).
+    const auto serialized = app_config_to_json(*cfg);
+    const auto reparsed = parse_app_config(serialized);
+    ASSERT_TRUE(reparsed) << "round-trip parse failed: " << reparsed.error().detail;
+    EXPECT_EQ(reparsed->max_turns, 42) << "max_turns must survive app_config_to_json round-trip (was " << reparsed->max_turns << ")";
+    ASSERT_EQ(reparsed->mcp_servers.size(), 1u);
+    EXPECT_EQ(reparsed->mcp_servers[0].name, "demo");
+
+    // Absent max_turns -> built-in default 32 (the raised default, finding #3).
+    const auto defaults = parse_app_config(R"({"mcp_servers":[]})");
+    ASSERT_TRUE(defaults) << defaults.error().detail;
+    EXPECT_EQ(defaults->max_turns, 32);
+
+    // The CLI flag is not part of the file format; it overrides at run time.
+    // (exercised in main.cpp — see the --max-turns flag wiring in apps/.)
 }
 
 } // namespace

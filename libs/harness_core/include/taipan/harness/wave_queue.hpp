@@ -58,7 +58,7 @@ class WaveQueue {
     /// returns its short abort report.
     [[nodiscard]] auto run(const taipan::llm::HarnessConfig& profiles,
                            ToolExecutorRegistry& tools,
-                           int max_turns = 16, bool verbose = false) -> std::expected<std::vector<std::string>, std::string>;
+                           int max_turns = 32, bool verbose = false) -> std::expected<std::vector<std::string>, std::string>;
 
     [[nodiscard]] auto repo_dir() const noexcept -> const std::string& { return repo_dir_; }
 

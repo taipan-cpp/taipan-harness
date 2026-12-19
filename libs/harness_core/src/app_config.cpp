@@ -45,11 +45,19 @@ namespace {
 
 auto parse_app_config(std::string_view json_doc) -> std::expected<AppConfig, taipan::llm::ConfigError>
 {
-    auto profiles = taipan::llm::parse_harness_config(json_doc);
-    if (!profiles) return std::unexpected(profiles.error());
-
     AppConfig cfg;
-    cfg.profiles = std::move(*profiles);
+    auto profiles = taipan::llm::parse_harness_config(json_doc);
+    if (profiles) {
+        cfg.profiles = std::move(*profiles);
+    } else if (profiles.error().kind == taipan::llm::ConfigErrorKind::MissingRequiredField) {
+        // A taipan.json that omits the llm `worker` profile (e.g. an
+        // mcp_servers / max_turns-only document) is still a valid app config:
+        // keep the default empty profiles instead of rejecting the doc. Only
+        // genuine JSON/profile parse errors propagate.
+        cfg.profiles = taipan::llm::HarnessConfig{};
+    } else {
+        return std::unexpected(profiles.error());
+    }
 
     const auto obj = detail::scan_object(json_doc, 0);
     if (const auto servers_raw = detail::raw_value_of(json_doc, "mcp_servers")) {
@@ -58,6 +66,9 @@ auto parse_app_config(std::string_view json_doc) -> std::expected<AppConfig, tai
                 cfg.mcp_servers.push_back(parse_mcp_server(el));
             }
         }
+    }
+    if (const auto turns_raw = obj["max_turns"]; !turns_raw.empty()) {
+        if (const auto n = detail::as_int64(turns_raw)) cfg.max_turns = *n;
     }
     return cfg;
 }
@@ -76,7 +87,9 @@ auto app_config_to_json(const AppConfig& c) -> std::string
         first = false;
         out += mcp_server_to_json(s);
     }
-    out += "]}";
+    out += ']';
+    out += ",\"max_turns\":" + std::to_string(c.max_turns);
+    out += '}';
     return out;
 }
 

@@ -62,11 +62,13 @@ class AgentLoop {
     /// `profiles.worker` drives the loop; `profiles.architect` (optional) is
     /// the escalation target. `repo_dir` is the git working tree for diffs and
     /// rollbacks. `max_turns` caps the worker loop so a runaway wave cannot
-    /// spin forever (INTENTS.md §2.3: no runaway output).
+    /// spin forever (INTENTS.md §2.3: no runaway output). The default is 32
+    /// (external review finding #3); taipan.json `max_turns` and the CLI
+    /// `--max-turns <N>` flag override it.
     struct Config {
         taipan::llm::HarnessConfig profiles{};
         std::string repo_dir;
-        int max_turns{16};
+        int max_turns{32};
         bool verbose{false};  // Wave 4.4: --verbose CLI feed (tool args preview + architect hint), stdout only
     };
 

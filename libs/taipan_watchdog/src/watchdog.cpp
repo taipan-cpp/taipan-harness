@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
-// libs/taipan_watchdog/src/watchdog.cpp — WatchdogEngine implementation.
+// libs/taipan_watchdog/src/watchdog.cpp — WatchdogEngine implementation (Wave 4.2a).
 //
 // Pure-stdlib TU: FNV-1a hashing, string compression, and git plumbing via
-// std::popen / std::system. INTENTS.md §2 — no harness_core/, taipan_llm/ or
-// taipan_mcp/ includes.
+// fork + execvp with an argv array (never /bin/sh, never std::system/popen).
+// INTENTS.md §2 — no harness_core/, taipan_llm/ or taipan_mcp/ includes; the
+// POSIX surface (posix_spawn/pipe/waitpid) stays inside this TU exactly like
+// the old std::system path did.
 
 #include "taipan/watchdog/watchdog.hpp"
 
@@ -13,8 +15,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <spawn.h>
+#include <string>
+#include <string_view>
+#include <sys/wait.h>
 #include <system_error>
+#include <unistd.h>
 #include <utility>
+#include <vector>
+
+// The process environment for posix_spawn: a TU-scope extern (NOT inside the
+// anonymous namespace — a namespace-scope extern forks a local symbol whose
+// text relocation breaks the PIE link with g++-16/ASan). libc owns `environ`.
+extern char** environ;
 
 namespace taipan::watchdog {
 namespace {
@@ -30,48 +44,74 @@ namespace {
     return out;
 }
 
-// Minimal single-quote shell wrapper: ' -> '\'' . Paths in tests are simple,
-// but the wrapper keeps create_checkpoint/rollback safe for arbitrary dirs.
-[[nodiscard]] inline auto shell_quote(std::string_view s) -> std::string
+// Run `git` with argv in repo_dir: capture stdout+stderr into out, return the
+// git exit code. No shell is involved — repo_dir and every argument ride as
+// separate argv elements, so spaces in paths and metacharacters ($(), quotes,
+// backticks) in values like commit messages can never break the command or
+// inject shell code (external review finding #2).
+[[nodiscard]] inline auto run_git_argv(std::string_view repo_dir, const std::vector<std::string>& args,
+                                       std::string& out) -> int
 {
-    std::string out;
-    out.reserve(s.size() + 8);
-    out += '\'';
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
+    out.clear();
+    if (repo_dir.empty()) return 127;
+
+    const std::string repo{repo_dir};
+    std::vector<char*> argv;
+    argv.reserve(3 + args.size());
+    argv.push_back(const_cast<char*>("git"));
+    argv.push_back(const_cast<char*>("-C"));
+    argv.push_back(const_cast<char*>(repo.data()));
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    int pipefd[2] = {-1, -1};
+    if (::pipe(pipefd) != 0) return 127;
+    const auto close_pipe = [&] {
+        if (pipefd[0] >= 0) ::close(pipefd[0]);
+        if (pipefd[1] >= 0) ::close(pipefd[1]);
+    };
+
+    posix_spawn_file_actions_t actions{};
+    const int init_rc = ::posix_spawn_file_actions_init(&actions);
+    if (init_rc != 0) { close_pipe(); return 127; }
+    struct ActionsGuard {
+        posix_spawn_file_actions_t* p;
+        ~ActionsGuard() noexcept { ::posix_spawn_file_actions_destroy(p); }
+    } ag{&actions};
+    if (::posix_spawn_file_actions_addclose(&actions, pipefd[0]) != 0 ||
+        ::posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) != 0 ||
+        ::posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO) != 0 ||
+        ::posix_spawn_file_actions_addclose(&actions, pipefd[1]) != 0) {
+        close_pipe(); return 127;
     }
-    out += '\'';
-    return out;
-}
 
-[[nodiscard]] inline auto git_command(std::string_view repo_dir, std::string_view args) -> std::string
-{
-    return "git -C " + shell_quote(repo_dir) + ' ' + std::string{args};
-}
+    pid_t pid = -1;
+    const int spawn_rc =
+        ::posix_spawnp(&pid, "git", &actions, nullptr, argv.data(), environ);
+    ::close(pipefd[1]);
+    pipefd[1] = -1;
+    if (spawn_rc != 0) { ::close(pipefd[0]); return 127; }
 
-// Run `git` for `args` in repo_dir, capture stdout, return {exit_code, output}.
-[[nodiscard]] inline auto run_git_capture(std::string_view repo_dir, std::string_view args) -> std::pair<int, std::string>
-{
-    std::string cmd = git_command(repo_dir, args) + " 2>/dev/null";
-    std::string out;
     std::array<char, 256> buf{};
-    errno = 0;
-    if (FILE* f = ::popen(cmd.c_str(), "r"); f) {
-        while (int n = static_cast<int>(std::fread(buf.data(), 1, buf.size(), f))) out.append(buf.data(), n);
-        const int st = ::pclose(f);
-        const int code = (st >= 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : 127;
-        return {code, out};
+    for (;;) {
+        const auto n = ::read(pipefd[0], buf.data(), buf.size());
+        if (n > 0) out.append(buf.data(), static_cast<std::size_t>(n));
+        else if (n == 0) break;
+        else if (errno != EINTR) break;
     }
-    return {127, {}};
+    ::close(pipefd[0]);
+    pipefd[0] = -1;
+
+    int st = 0;
+    if (::waitpid(pid, &st, 0) < 0) return 127;
+    return (WIFEXITED(st)) ? WEXITSTATUS(st) : 127;
 }
 
-// Run `git` for `args` in repo_dir, return exit code (0 == success).
-[[nodiscard]] inline auto run_git_status(std::string_view repo_dir, std::string_view args) -> int
+// Run `git` with argv in repo_dir, return exit code (0 == success). No shell.
+[[nodiscard]] inline auto run_git_status(std::string_view repo_dir, const std::vector<std::string>& args) -> int
 {
-    std::string cmd = git_command(repo_dir, args) + " >/dev/null 2>&1";
-    const int st = std::system(cmd.c_str());
-    return (st >= 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : 127;
+    std::string sink;
+    return run_git_argv(repo_dir, args, sink);
 }
 
 // Trim trailing whitespace (rev-parse HEAD output ends in "\n").
@@ -169,7 +209,8 @@ void WatchdogEngine::reset() noexcept
 auto WatchdogEngine::create_checkpoint(std::string_view repo_dir) -> std::expected<std::string, std::string>
 {
     if (repo_dir.empty()) return std::unexpected("create_checkpoint: repo_dir is empty");
-    auto [code, out] = run_git_capture(repo_dir, "rev-parse HEAD");
+    std::string out;
+    const int code = run_git_argv(repo_dir, {"rev-parse", "HEAD"}, out);
     if (code != 0 || out.empty()) return std::unexpected("create_checkpoint: git rev-parse HEAD failed (code " +
                                                           std::to_string(code) + ")");
     auto hash = trim_right(out);
@@ -182,9 +223,9 @@ auto WatchdogEngine::rollback_to_checkpoint(std::string_view repo_dir, std::stri
 {
     if (repo_dir.empty()) return std::unexpected("rollback_to_checkpoint: repo_dir is empty");
     if (commit_hash.empty()) return std::unexpected("rollback_to_checkpoint: commit_hash is empty");
-    if (run_git_status(repo_dir, "reset --hard " + std::string{commit_hash}) != 0)
+    if (run_git_status(repo_dir, {"reset", "--hard", std::string{commit_hash}}) != 0)
         return std::unexpected("rollback_to_checkpoint: git reset --hard failed");
-    if (run_git_status(repo_dir, "clean -fd") != 0)
+    if (run_git_status(repo_dir, {"clean", "-fd"}) != 0)
         return std::unexpected("rollback_to_checkpoint: git clean -fd failed");
     return {};
 }

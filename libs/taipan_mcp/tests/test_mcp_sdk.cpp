@@ -106,6 +106,66 @@ TEST(McpSdk, InputSchemaGeneratedFromReflectedStructs)
     EXPECT_EQ(tools.find(R"("required":["tags"])"), std::string::npos);
 }
 
+// --- 13. structural top-level key lookup (external review finding #1) ----------
+// `detail::raw_value_of` must walk the OUTERMOST object level only: nested
+// `{...}`, `[...]` and string literals are skipped structurally, so a nested
+// `"name"` inside `arguments` in tools/call never shadows the tool name. The
+// byte order is deliberately adversarial — the nested key appears BEFORE the
+// top-level one (the naive `obj.find("\"key\":")` returned the nested value).
+
+TEST(McpJsonRpc, RawValueOfSkipsNestedKeysAtTopLevel)
+{
+    // Nested "name" (inside arguments) precedes the top-level "name".
+    const std::string params = R"({"name":"echo","arguments":{"name":"inner-name","arguments":{"name":"deep"}}})";
+    EXPECT_EQ(detail::raw_value_of(params, "name").value_or(""), "\"echo\"")
+        << "nested arguments.name must not shadow the top-level tool name";
+
+    // Same shape, nested key first by bytes, top-level key last.
+    const std::string reversed = R"({"arguments":{"name":"deep","arguments":{"name":"inner-name"}},"name":"greet"})";
+    EXPECT_EQ(detail::raw_value_of(reversed, "name").value_or(""), "\"greet\"")
+        << "the FIRST top-level key wins regardless of bytes before it";
+
+    // Balanced capture: the whole arguments object comes back verbatim.
+    const std::string with_args = R"({"name":"echo","arguments":{"name":"inner-name"}})";
+    EXPECT_EQ(detail::raw_value_of(with_args, "arguments").value_or(""), R"({"name":"inner-name"})");
+
+    // Key absent at the top level (only nested) -> nullopt, never an empty hit.
+    const std::string only_nested = R"({"arguments":{"name":"deep"}})";
+    EXPECT_FALSE(detail::raw_value_of(only_nested, "name").has_value());
+
+    // Malformed envelopes never substring-match inside a string literal:
+    // the "method" text appears inside a string value, not as a top-level key.
+    const std::string in_string = R"({"id":1,"params":"a method: name string"})";
+    EXPECT_FALSE(detail::raw_value_of(in_string, "method").has_value());
+
+    // Empty / non-object envelopes -> nullopt (no crash, no false hit).
+    EXPECT_FALSE(detail::raw_value_of("", "name").has_value());
+    EXPECT_FALSE(detail::raw_value_of("[]", "name").has_value());
+    EXPECT_FALSE(detail::raw_value_of("42", "name").has_value());
+}
+
+TEST(McpJsonRpc, DispatchToolsCallUsesTopLevelNameOverNestedArgumentsName)
+{
+    const tool_registry reg = make_registry();
+    mcp_server srv{reg};
+
+    // Adversarial order: the nested "name" inside arguments is the FIRST
+    // occurrence by bytes. The handler must bind the TOP-LEVEL "name" (greet)
+    // and pass arguments.name through as the greet argument — the reply is
+    // "Hi Ms wave-name", which is only possible when the top-level key won.
+    // The naive substring lookup resolved name="wave-name" -> -32601 instead.
+    const std::string req =
+        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"greet","arguments":{"name":"wave-name","title":"Ms"}}})";
+    const auto resp = dispatch_request(srv, req);
+    ASSERT_TRUE(resp) << "dispatch failed: " << resp.value_or("");
+    EXPECT_NE(resp->find(R"("id":3)"), std::string::npos);
+    // greet succeeded with the NESTED name as its argument — top-level won.
+    EXPECT_NE(resp->find(R"("text":"Hi Ms wave-name")"), std::string::npos)
+        << "reply: " << resp.value_or("");
+    EXPECT_EQ(resp->find(R"("code":-32601)"), std::string::npos) << "nested name must not become the tool name";
+    EXPECT_EQ(resp->find(R"("code":-32600)"), std::string::npos) << "the top-level tool name must not be empty";
+}
+
 TEST(McpSdk, ToolDescriptionsAreEmbedded)
 {
     const tool_registry reg = make_registry();

@@ -36,6 +36,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -43,9 +45,11 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <spawn.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -54,6 +58,8 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+extern char** environ;
 
 #include <gtest/gtest.h>
 
@@ -307,24 +313,119 @@ struct MockServer {
 
 // --- git helpers (mirrors test_watchdog.cpp; the tests own the POSIX surface) --
 
+// Split a shell-style command line into argv words (whitespace-separated;
+// quotes are honoured so values with spaces ride as ONE argv element and no
+// /bin/sh ever sees the command). `git -C repo <words...>` stays argv-safe.
+[[nodiscard]] static auto split_argv(std::string_view cmd) -> std::vector<std::string>
+{
+    std::vector<std::string> out;
+    std::string cur;
+    bool quoted = false;
+    char quote = 0;
+    for (char c : cmd) {
+        if (c == ' ' && !quoted) {
+            if (!cur.empty()) { out.push_back(std::move(cur)); cur.clear(); }
+        } else if ((c == '"' || c == '\'') && !quoted) {
+            quoted = true; quote = c;
+        } else if (quoted && c == quote) {
+            quoted = false;
+        } else {
+            cur += c;
+        }
+    }
+    if (!cur.empty()) out.push_back(std::move(cur));
+    return out;
+}
+
+// Declaration first: git_capture/git_status call git_run before its definition.
+[[nodiscard]] static auto git_run(const fs::path& repo, const std::vector<std::string>& args, bool capture)
+    -> std::pair<int, std::string>;
+
 [[nodiscard]] static auto git_capture(const fs::path& repo, std::string_view args) -> std::pair<int, std::string>
 {
-    std::string cmd = "git -C '" + repo.string() + "' " + std::string{args} + " 2>/dev/null";
-    std::string out;
-    std::array<char, 256> buf{};
-    if (FILE* f = ::popen(cmd.c_str(), "r"); f) {
-        while (int n = static_cast<int>(std::fread(buf.data(), 1, buf.size(), f))) out.append(buf.data(), n);
-        const int st = ::pclose(f);
-        return {(st >= 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : 127, out};
-    }
-    return {127, {}};
+    return git_run(repo, split_argv(args), true);
 }
 
 [[nodiscard]] static auto git_status(const fs::path& repo, std::string_view args) -> int
 {
-    std::string cmd = "git -C '" + repo.string() + "' " + std::string{args} + " >/dev/null 2>&1";
-    const int st = std::system(cmd.c_str());
-    return (st >= 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : 127;
+    return git_run(repo, split_argv(args), false).first;
+}
+
+// Vector overload: callers that need a value (e.g. a commit message) to ride as
+// its own argv element pass the words directly.
+[[nodiscard]] static auto git_status(const fs::path& repo, const std::vector<std::string>& args) -> int
+{
+    return git_run(repo, args, false).first;
+}
+
+[[nodiscard]] static auto git_capture(const fs::path& repo, const std::vector<std::string>& args) -> std::pair<int, std::string>
+{
+    return git_run(repo, args, true);
+}
+
+// Run `git -C repo argv...` via fork+execvp (no shell): repo paths with spaces
+// and metacharacters ($(), quotes) in values like commit messages are safe.
+[[nodiscard]] static auto git_run(const fs::path& repo, const std::vector<std::string>& args, bool capture)
+    -> std::pair<int, std::string>
+{
+    if (repo.empty()) return {127, {}};
+    std::vector<char*> argv;
+    argv.reserve(4 + args.size());
+    argv.push_back(const_cast<char*>("git"));
+    argv.push_back(const_cast<char*>("-C"));
+    argv.push_back(const_cast<char*>(repo.c_str()));
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    int pipefd[2] = {-1, -1};
+    if (capture) {
+        if (::pipe(pipefd) != 0) return {127, {}};
+    }
+    posix_spawn_file_actions_t actions{};
+    if (::posix_spawn_file_actions_init(&actions) != 0) {
+        if (capture) { ::close(pipefd[0]); ::close(pipefd[1]); }
+        return {127, {}};
+    }
+    struct ActionsGuard {
+        posix_spawn_file_actions_t* p;
+        ~ActionsGuard() noexcept { ::posix_spawn_file_actions_destroy(p); }
+    } ag{&actions};
+    if (capture) {
+        if (::posix_spawn_file_actions_addclose(&actions, pipefd[0]) != 0 ||
+            ::posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) != 0 ||
+            ::posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO) != 0 ||
+            ::posix_spawn_file_actions_addclose(&actions, pipefd[1]) != 0) {
+            ::close(pipefd[0]); ::close(pipefd[1]); return {127, {}};
+        }
+    } else {
+        if (::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
+            ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0) {
+            return {127, {}};
+        }
+    }
+
+    pid_t pid = -1;
+    if (::posix_spawn(&pid, "/usr/bin/git", &actions, nullptr, argv.data(), environ) != 0) {
+        if (capture) { ::close(pipefd[0]); ::close(pipefd[1]); }
+        return {127, {}};
+    }
+    if (capture) ::close(pipefd[1]);
+
+    std::string out;
+    if (capture) {
+        std::array<char, 256> buf{};
+        for (;;) {
+            const auto n = ::read(pipefd[0], buf.data(), buf.size());
+            if (n > 0) out.append(buf.data(), static_cast<std::size_t>(n));
+            else if (n == 0) break;
+            else if (errno != EINTR) break;
+        }
+        ::close(pipefd[0]);
+    }
+
+    int st = 0;
+    if (::waitpid(pid, &st, 0) < 0) return {127, {}};
+    return {(WIFEXITED(st)) ? WEXITSTATUS(st) : 127, out};
 }
 
 [[nodiscard]] static auto make_temp_repo() -> fs::path
@@ -353,7 +454,7 @@ static void write_file(const fs::path& repo, std::string_view name, std::string_
 static void commit_all(const fs::path& repo, std::string_view message)
 {
     if (git_status(repo, "add -A") != 0) throw std::runtime_error("git add failed");
-    if (git_status(repo, "commit -q -m " + std::string{message}) != 0) throw std::runtime_error("git commit failed");
+    if (git_status(repo, {"commit", "-q", "-m", std::string{message}}) != 0) throw std::runtime_error("git commit failed");
 }
 
 // --- harness builder (fresh microkernel per wave: watchdog counters reset) -----
@@ -403,6 +504,40 @@ TEST(AgentLoop, SuccessfulCycleWithWriteFileAndReadFile)
 
     mock.server->stop(); mock.server->join();
     fs::remove_all(tmp, ec);
+}
+
+// --- 13. git argv execution: commit messages with shell metacharacters ride ---
+// as a single argv element (external review finding #2). The message carries
+// $(), single quotes, double quotes, backticks and spaces — the exact payload
+// that broke `git commit -q -m <message>` through /bin/sh. With execvp there
+// is no shell, so the commit must succeed verbatim and `git log --oneline`
+// must show the whole message. Also exercises a repo path WITH A SPACE for
+// `git -C <repo_dir>` argv riding.
+
+TEST(GitUtils, CommitAllWithSpecialCharsRidesAsArgvAndRepoPathWithSpaces)
+{
+    const fs::path repo = make_temp_repo();
+    // A repo directory whose path contains a space (WaveQueue --repo paths).
+    const fs::path spaced = fs::temp_directory_path() / ("taipan_git_execvp_test_" + std::to_string(::getpid()) + " dir");
+    std::error_code ec;
+    fs::remove_all(spaced, ec);
+    fs::create_directories(spaced, ec);
+    if (git_status(spaced, "init -q") != 0) throw std::runtime_error("git init failed");
+    git_status(spaced, "config user.name test");
+    git_status(spaced, "config user.email test@example.com");
+    write_file(spaced, "f.txt", "v1");
+
+    const std::string message = "wave $() 'single' \"double\" back`tick and spaces";
+    ASSERT_TRUE(git::commit_all(spaced.string(), message)) << "commit_all must survive metacharacters";
+
+    auto [log_code, log_out] = git_capture(spaced, "log --oneline -1");
+    (void)log_code;
+    EXPECT_NE(log_out.find(message), std::string::npos) << "git log: " << log_out;
+
+    // diff_text on the clean tree is empty; the commit did not leak shell noise.
+    EXPECT_TRUE(git::diff_text(spaced.string()).empty());
+
+    fs::remove_all(spaced, ec);
 }
 
 // --- 2. 3 identical errors -> WatchdogPlugin -> architect escalation -----------
@@ -1245,5 +1380,3 @@ TEST(WaveQueue, WatchdogAlertForwardedToCallbackOnAbort)
 
     mock.server->stop(); mock.server->join();
 }
-
-

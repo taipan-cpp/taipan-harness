@@ -134,34 +134,23 @@ struct RawObject {
     return std::nullopt;
 }
 
-// Raw JSON value text following the first `"key":` inside obj (objects/arrays
-// returned balanced verbatim; strings with their quotes).
+// Raw JSON value text following the first `"key":` at the OUTERMOST object
+// level of obj (nested objects/arrays and string literals are skipped
+// structurally, so a nested `"name"` inside `arguments` never shadows a
+// top-level key). Objects/arrays are returned balanced verbatim; strings
+// with their quotes. nullopt when the key is absent or the envelope is
+// malformed at the scanned level.
 [[nodiscard]] inline auto raw_value_of(std::string_view obj, std::string_view key) noexcept -> std::optional<std::string>
 {
-    const std::string needle = std::string{"\""} + std::string{key} + "\":";
-    std::size_t p = obj.find(needle);
-    if (p == std::string_view::npos) return std::nullopt;
-    p += needle.size();
-    auto rest = obj.substr(p);
-    p = skip_ws(obj, p);
-    if (p >= obj.size()) return std::nullopt;
-    if (obj[p] == '{' || obj[p] == '[') {
-        const auto end = scan_value(obj, p);
-        if (end == p) return std::nullopt;
-        return std::string{obj.substr(p, end - p)};
+    if (obj.empty() || obj.front() != '{') return std::nullopt;
+    const auto scanned = scan_object(obj, 0);
+    for (std::size_t i = 0; i + 1 < scanned.pairs.size(); i += 2) {
+        if (scanned.pairs[i] != key) continue;
+        const auto raw = scanned.pairs[i + 1];
+        if (raw.empty()) return std::nullopt;
+        return std::string{raw};
     }
-    if (obj[p] == '"') {
-        const auto end = scan_string(obj, p);
-        if (end == p) return std::nullopt;
-        return std::string{obj.substr(p, end - p)};
-    }
-    std::size_t i = p;
-    while (i < obj.size()) {
-        char d = obj[i];
-        if (d == ',' || d == '}' || d == ']' || d == ' ' || d == '\t' || d == '\n' || d == '\r') break;
-        ++i;
-    }
-    return std::string{obj.substr(p, i - p)};
+    return std::nullopt;
 }
 
 // Collect the raw JSON text of every element of a JSON array (given the raw

@@ -121,33 +121,73 @@ inline auto skip_ws(std::string_view& s) noexcept -> void
     return std::nullopt;
 }
 
-// Raw JSON value text that follows the first occurrence of `"key":` inside obj.
+// Raw JSON value text that follows the first `"key":` at the OUTERMOST object
+// level of obj. Nested objects/arrays and string literals are skipped
+// structurally (never substring-searched), so a nested `"name"` inside
+// `arguments` in tools/call never shadows the tool name. Objects/arrays are
+// returned balanced verbatim; strings with their quotes.
 [[nodiscard]] inline auto raw_value_of(std::string_view obj, std::string_view key) noexcept -> std::optional<std::string>
 {
-    const std::string needle = std::string{"\""} + std::string{key} + "\":";
-    std::size_t p = obj.find(needle);
-    if (p == std::string_view::npos) return std::nullopt;
-    p += needle.size();
-    auto rest = obj.substr(p);
-    skip_ws(rest);
-    if (rest.empty()) return std::nullopt;
-    if (rest.front() == '{' || rest.front() == '[') {
-        auto bal = balanced_text(obj, p);
-        return bal ? std::optional<std::string>{*bal} : std::nullopt;
-    }
-    if (rest.front() == '"') {
-        for (std::size_t i = 1; i < rest.size(); ++i) {
-            if (rest[i] == '\\') {
-                ++i;
-                continue;
-            }
-            if (rest[i] == '"') return std::string{rest.substr(0, i + 1)};
+    if (obj.empty() || obj.front() != '{') return std::nullopt;
+    std::string_view s = obj;
+    skip_ws(s);
+    if (s.empty() || s.front() != '{') return std::nullopt;
+    s.remove_prefix(1);
+    while (true) {
+        skip_ws(s);
+        if (s.empty()) return std::nullopt;
+        if (s.front() == '}') return std::nullopt;   // key not found at top level
+        if (s.front() != '"') return std::nullopt;   // malformed key — stop scanning level
+        // scan string literal (with escapes) -> key text without quotes
+        std::size_t i = 1;
+        while (i < s.size()) {
+            const char c = s[i];
+            if (c == '\\') { i += 2; continue; }
+            if (c == '"') break;
+            ++i;
         }
-        return std::nullopt;
+        if (i >= s.size()) return std::nullopt;      // unterminated key string
+        const std::string_view k{s.data() + 1, i - 1};
+        s.remove_prefix(i + 1);
+        skip_ws(s);
+        if (s.empty() || s.front() != ':') return std::nullopt;
+        s.remove_prefix(1);
+        skip_ws(s);
+        if (s.empty()) return std::nullopt;
+        std::size_t v_start = 0;
+        std::size_t v_end = 0;
+        const char c = s.front();
+        if (c == '{' || c == '[') {
+            auto bal = balanced_text(s, 0);
+            if (!bal) return std::nullopt;
+            v_end = bal->size();
+            if (k == key) return std::string{*bal};
+        } else if (c == '"') {
+            std::size_t j = 1;
+            while (j < s.size()) {
+                if (s[j] == '\\') { ++j; if (j >= s.size()) return std::nullopt; ++j; continue; }
+                if (s[j] == '"') { v_end = j + 1; break; }
+                ++j;
+            }
+            if (v_end == 0) return std::nullopt;
+            if (k == key) return std::string{s.substr(0, v_end)};
+        } else {
+            std::size_t j = 0;
+            while (j < s.size()) {
+                const char d = s[j];
+                if (d == ',' || d == '}' || d == ']' || d == ' ' || d == '\t' || d == '\n' || d == '\r') break;
+                ++j;
+            }
+            v_end = j;
+            if (k == key) return std::string{s.substr(0, v_end)};
+        }
+        s.remove_prefix(v_end);
+        skip_ws(s);
+        if (s.empty()) return std::nullopt;
+        if (s.front() == ',') { s.remove_prefix(1); continue; }
+        if (s.front() == '}') return std::nullopt;   // key not found at top level
+        return std::nullopt;                          // malformed tail — stop level
     }
-    std::size_t i = 0;
-    while (i < rest.size() && rest[i] != ',' && rest[i] != '}') ++i;
-    return std::string{rest.substr(0, i)};
 }
 
 [[nodiscard]] inline auto extract_method(std::string_view request_json) noexcept -> std::string

@@ -33,6 +33,10 @@ struct McpServerConfig {
 struct AppConfig {
     taipan::llm::HarnessConfig profiles;
     std::vector<McpServerConfig> mcp_servers;
+    // Wave-loop budget forwarded to AgentLoop::Config / WaveQueue::run.
+    // Default 32 (external review finding #3); the CLI `--max-turns <N>`
+    // flag overrides it at run time.
+    std::int64_t max_turns{32};
 };
 
 [[nodiscard]] auto parse_app_config(std::string_view json_doc) -> std::expected<AppConfig, taipan::llm::ConfigError>;
