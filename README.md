@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/taipan-cpp/taipan-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/taipan-cpp/taipan-harness/actions/workflows/ci.yml) ![C++26 (P2996 Reflection)](https://img.shields.io/badge/C%2B%2B26-P2996%20Reflection-blue) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
+**Язык / Language:** [English](README.md) | [Русский](README.ru.md)
+
 Isolated C++26 MCP layer (`taipan::mcp`) on top of the base `taipan`
 (connected only through `FetchContent` — `codec`, `core`, `http1`, `http2`,
 `io::epoll`) plus three autonomous SDK layers and a Cordis-like microkernel: a
