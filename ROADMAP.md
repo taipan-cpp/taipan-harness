@@ -1,5 +1,13 @@
 # Roadmap: `taipan-mcp`, `taipan-llm`, `taipan-watchdog` and `taipan-harness` (Stage 4)
 
+## Current status: v0.1
+
+- 87/87 tests pass under ASan + UBSan (`-std=c++26 -freflection -fsanitize=address,undefined`).
+- Integration with `taipan-cpp/taipan` via CMake `FetchContent` (`taipan::codec`, `taipan::core`, `taipan::http1`, `taipan::http2`, `taipan::io::epoll`); no copied upstream sources in this repo.
+- CLI alias `tpn` for the `taipan-harness` entrypoint.
+- Safe child-process launch through `posix_spawnp` (no shell interpolation), under `setpgid` + `kill(-pgid)`.
+- Per-wave AgentLoop budget defaults to `--max-turns 32`.
+
 - [x] **Wave 1 (`libs/taipan_mcp`):** MCP core (JSON-RPC 2.0), reflective `inputSchema` generation from C++26 P2996 + P3394, and `StdioTransport` (10/10 tests).
 - [x] **Wave 2 (`libs/taipan_mcp`):** Modern `StreamableHttpTransport` and the live `examples/mcp_demo_server` (14/14 tests).
 - [x] **Wave 3 (`libs/taipan_mcp`):** MCP `Resources`, `Prompts`, string escaping of `CallToolResult`, and the reference `examples/realworld_mcp_server` (15/15 tests).
@@ -32,3 +40,8 @@
   `taipan::io::epoll` budget gains sibling adapters (`kqueue` for macOS/BSD,
   `IOCP` for Windows); on Windows the child-process safety net moves from
   `setpgid`/`kill(-pgid)` to Win32 Job Objects with `TerminateJobObject`.
+- [ ] **Bidirectional schema bridge (OpenAPI/MCP <-> C++26 DTO):** import
+  external `openapi.json` specs and MCP tool catalogs into typed C++26 DTOs
+  (P2996 reflection) at build time via `FetchContent` — no code generators,
+  no protoc/openapi-generator step; the same bridge emits `inputSchema` back
+  for `tools/list` responses, keeping the reflective path authoritative.
