@@ -169,8 +169,8 @@ namespace fs = std::filesystem;
     fs::remove_all(repo, ec);
     fs::create_directories(repo, ec);
     if (git_status(repo, "init -q") != 0) throw std::runtime_error("git init failed");
-    git_status(repo, "config user.name test");
-    git_status(repo, "config user.email test@example.com");
+    if (git_status(repo, "config user.name test") != 0) throw std::runtime_error("git config user.name failed");
+    if (git_status(repo, "config user.email test@example.com") != 0) throw std::runtime_error("git config user.email failed");
     return repo;
 }
 
@@ -224,8 +224,8 @@ TEST(WatchdogRepeatDetector, ThreeIdenticalRepeatsFireStuckInLoop)
 TEST(WatchdogRepeatDetector, FourthIdenticalStepStartsNewCycle)
 {
     WatchdogEngine wd;
-    wd.record_step("timeout", "d");
-    wd.record_step("timeout", "d");
+    (void)wd.record_step("timeout", "d");
+    (void)wd.record_step("timeout", "d");
     EXPECT_EQ(wd.record_step("timeout", "d").status, WatchdogStatus::StuckInLoop);
     // cycle restarted: identical steps 1..2 are Ok again, step 3 fires again.
     EXPECT_EQ(wd.record_step("timeout", "d").status, WatchdogStatus::Ok);
@@ -455,8 +455,8 @@ TEST(WatchdogCheckpoint, RepoDirWithSpacesSurvivesArgvExecution)
     fs::remove_all(repo, ec);
     fs::create_directories(repo, ec);
     if (git_status(repo, "init -q") != 0) throw std::runtime_error("git init failed");
-    git_status(repo, "config user.name test");
-    git_status(repo, "config user.email test@example.com");
+    ASSERT_EQ(git_status(repo, "config user.name test"), 0);
+    ASSERT_EQ(git_status(repo, "config user.email test@example.com"), 0);
     write_file(repo, "f.txt", "v1");
     commit_all(repo, "seed with $() and 'quotes'");
 

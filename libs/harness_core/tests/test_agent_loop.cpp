@@ -435,8 +435,8 @@ struct MockServer {
     fs::remove_all(repo, ec);
     fs::create_directories(repo, ec);
     if (git_status(repo, "init -q") != 0) throw std::runtime_error("git init failed");
-    git_status(repo, "config user.name test");
-    git_status(repo, "config user.email test@example.com");
+    if (git_status(repo, "config user.name test") != 0) throw std::runtime_error("git config user.name failed");
+    if (git_status(repo, "config user.email test@example.com") != 0) throw std::runtime_error("git config user.email failed");
     return repo;
 }
 
@@ -523,8 +523,8 @@ TEST(GitUtils, CommitAllWithSpecialCharsRidesAsArgvAndRepoPathWithSpaces)
     fs::remove_all(spaced, ec);
     fs::create_directories(spaced, ec);
     if (git_status(spaced, "init -q") != 0) throw std::runtime_error("git init failed");
-    git_status(spaced, "config user.name test");
-    git_status(spaced, "config user.email test@example.com");
+    ASSERT_EQ(git_status(spaced, "config user.name test"), 0);
+    ASSERT_EQ(git_status(spaced, "config user.email test@example.com"), 0);
     write_file(spaced, "f.txt", "v1");
 
     const std::string message = "wave $() 'single' \"double\" back`tick and spaces";
